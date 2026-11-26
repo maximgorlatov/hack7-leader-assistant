@@ -1,0 +1,23 @@
+name: Новый руководитель
+goals: []
+vip_senders: []
+always_ask: []
+never_without_confirmation:
+  - Бюджеты и скидки, кадровые решения, обязательства клиентам и письма руководству.
+channels:
+  decisions: Telegram
+  protocols: Outlook
+  tasks: Реестр поручений
+rhythm:
+  morning: '08:30'
+timezone: Europe/Moscow
+authority:
+  expense_limit_rub: 0
+reminder_days: 2
+style: Коротко и по делу. Указывать владельца и следующий шаг.
+protected_slots: []
+time_assumptions:
+  minutes_per_email: 2
+  minutes_per_meeting: 30
+  minutes_per_protocol: 15
+  delegated_meetings_per_week: 0

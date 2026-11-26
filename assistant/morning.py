@@ -113,13 +113,14 @@ def pending_mail(inbox: list[Email], today: date, profile: Profile,
                   key=received)
 
 
-def build_plan(today: date, profile: Profile, calendar: str | Path, tasks: str | Path,
+def build_plan(today: date, profile: Profile, calendar: str | Path | None, tasks: str | Path | None,
                triaged: list[tuple[Email, Decision]], *, resolved: set[str] | None = None,
-               assignments: tuple[Assignment, ...] = ()) -> MorningPlan:
+               assignments: tuple[Assignment, ...] = (), extra_events: tuple[Event, ...] = ()) -> MorningPlan:
     start = datetime.combine(today, time.min, profile.timezone)
     end = start + timedelta(days=1)
+    events = read_calendar(calendar, profile.timezone) if calendar else ()
     day_events = sorted(
-        (event for event in read_calendar(calendar, profile.timezone)
+        (event for event in (*events, *extra_events)
          if event.start < end and (event.end > start or event.end == event.start == start)),
         key=lambda event: event.start,
     )
@@ -146,7 +147,7 @@ def build_plan(today: date, profile: Profile, calendar: str | Path, tasks: str |
     ask = {email.id: decision for email, decision in triaged if decision.action == Action.ASK}
     approvals = tuple((email, ask[email.id]) for email in
                       pending_mail([email for email, _ in triaged if email.id in ask], today, profile, resolved or set()))
-    snapshot = read_tasks(tasks)
+    snapshot = read_tasks(tasks) if tasks else ()
     leader_tasks = owned_open(snapshot, profile.name)
     overdue = [Task(task.title, task.owner, task.due) for task in overdue_by_date(snapshot, today)]
     recurring = []

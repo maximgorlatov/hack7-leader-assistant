@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{% block title %}ИИ-помощник руководителя{% endblock %}</title>
+<style>
+:root{color-scheme:light;--page:#f2f5f2;--card:#fff;--ink:#142921;--muted:#465a50;--line:#dce5de;--accent:#135540;--soft:#e8f2eb}
+*{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--ink);font:16px/1.55 system-ui,sans-serif}
+.shell{width:min(1100px,calc(100% - 40px));margin:auto}header{background:#16392d;color:#fff}header .shell{display:flex;align-items:center;justify-content:space-between;min-height:67px;gap:1rem}header a{color:#fff;font-weight:650;text-decoration:none}header span{font-size:.85rem;color:#daece1}
+main{padding:2.4rem 0 4rem}h1,h2,h3,p{margin:0}h1{font-size:clamp(1.9rem,4vw,3.3rem);line-height:1.05;letter-spacing:-.055em}h2{font-size:1.22rem;letter-spacing:-.02em}h3{font-size:.95rem}small,.muted{color:var(--muted)}.stack{display:grid;gap:1rem}.space{margin-top:1.25rem}
+a{color:var(--accent)}.bar{display:flex;flex-wrap:wrap;gap:.7rem;align-items:center;justify-content:space-between}
+nav{display:flex;flex-wrap:wrap;gap:.45rem}nav a,.button,button{display:inline-flex;align-items:center;min-height:42px;padding:.5rem .8rem;border-radius:9px;border:1px solid var(--line);background:var(--card);color:var(--accent);font:inherit;font-weight:600;text-decoration:none;cursor:pointer}
+nav a[aria-current],.primary{color:#fff;background:var(--accent);border-color:var(--accent)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:15px;padding:1.15rem}
+.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.8rem}.metric strong{display:block;font-size:2.12rem;line-height:1.28;letter-spacing:-.06em;font-variant-numeric:tabular-nums}.metric:first-child{background:var(--soft)}.metric p{font-size:.83rem;color:var(--muted)}
+.columns{display:grid;grid-template-columns:1fr 1.1fr;align-items:start;gap:.8rem}.row{display:flex;justify-content:space-between;gap:1rem;padding:.62rem 0;border-bottom:1px solid var(--line)}.row:last-child{border:0}.row strong{white-space:nowrap}
+.events{list-style:none;padding:0;margin:.5rem 0 0}.events li{display:grid;grid-template-columns:5.2rem 1fr;gap:.6rem;padding:.65rem 0;border-bottom:1px solid var(--line)}.events li:last-child{border:0}.events time{font-variant-numeric:tabular-nums;color:var(--muted)}
+form .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.85rem}label{display:grid;gap:.25rem;font-weight:600}input,textarea{width:100%;padding:.55rem .65rem;border:1px solid #9eb1a4;border-radius:7px;background:#fcfdfc;color:inherit;font:inherit}textarea{resize:vertical}.days{display:flex;flex-wrap:wrap;gap:.8rem}.days label,.inline{display:flex;align-items:center;gap:.3rem;font-weight:450}input[type=checkbox]{width:auto;accent-color:var(--accent)}fieldset{border:1px solid var(--line);border-radius:9px}
+.login{max-width:470px;margin:2rem auto}.error{color:#823627;background:#faece6;padding:.7rem;border-radius:8px}.actions{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center}.formula{margin-top:.6rem;font-size:.86rem;color:var(--muted)}
+@media(max-width:800px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.columns{grid-template-columns:1fr}}
+@media(max-width:500px){.shell{width:calc(100% - 24px)}main{padding-top:1.4rem}form .grid{grid-template-columns:1fr}.card{padding:.8rem}}
+</style>
+</head>
+<body>
+<header><div class="shell"><a href="/">ИИ-помощник руководителя</a>{% if demo %}<span>Демо · данные заказчика</span>{% endif %}</div></header>
+<main class="shell">{% block body %}{% endblock %}</main>
+</body>
+</html>

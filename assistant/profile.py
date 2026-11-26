@@ -47,6 +47,14 @@ class ProtectedSlot:
 
 
 @dataclass(frozen=True)
+class TimeAssumptions:
+    minutes_per_email: int = 2
+    minutes_per_meeting: int = 30
+    minutes_per_protocol: int = 15
+    delegated_meetings_per_week: int = 0
+
+
+@dataclass(frozen=True)
 class Profile:
     id: str
     name: str
@@ -65,6 +73,9 @@ class Profile:
     routes: dict[str, str]
     expense_limit_rub: int = 0
     reminder_days: int = 2
+    vip_senders: tuple[str, ...] = ()
+    always_ask: tuple[str, ...] = ()
+    time_assumptions: TimeAssumptions = TimeAssumptions()
 
 
 def _nonnegative_int(value: object, field: str, maximum: int) -> int:
@@ -187,14 +198,22 @@ def load_profile(path: str | Path) -> Profile:
         data = yaml.safe_load(text)
     else:
         raise ValueError(f'Формат профиля должен быть YAML или Markdown: {path}')
+    return profile_from_data(data)
+
+
+def profile_from_data(data: dict) -> Profile:
     if not isinstance(data, dict):
-        raise ValueError(f'Профиль должен содержать словарь настроек: {path}')
+        raise ValueError('Профиль должен содержать словарь настроек')
 
     routes = _string_map(data.get('routes', DEFAULT_ROUTES), 'routes')
     rhythm = _string_map(data.get('rhythm', {}), 'rhythm')
     authority = data.get('authority', {})
     if not isinstance(authority, dict):
         raise ValueError('authority: ожидается словарь полномочий')
+    estimates = data.get('time_assumptions', {})
+    if not isinstance(estimates, dict):
+        raise ValueError('time_assumptions: ожидается словарь допущений')
+    defaults = TimeAssumptions()
     return Profile(
         id=_required(data, 'id'),
         name=_required(data, 'name'),
@@ -217,4 +236,10 @@ def load_profile(path: str | Path) -> Profile:
         expense_limit_rub=_nonnegative_int(authority.get('expense_limit_rub', 0),
                                            'authority.expense_limit_rub', (2**63 - 1) // 100),
         reminder_days=_nonnegative_int(data.get('reminder_days', 2), 'reminder_days', date.max.toordinal()),
+        vip_senders=_strings(data.get('vip_senders', []), 'vip_senders'),
+        always_ask=_strings(data.get('always_ask', []), 'always_ask'),
+        time_assumptions=TimeAssumptions(**{
+            key: _nonnegative_int(estimates.get(key, default), key, 1440)
+            for key, default in vars(defaults).items()
+        }),
     )

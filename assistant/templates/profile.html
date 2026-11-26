@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}Профиль · ИИ-помощник{% endblock %}
+{% block body %}
+<div class="stack">
+<a href="/{% if current_id and not create %}?profile={{ current_id }}{% endif %}">← Метрики</a>
+<h1>{% if create %}Подключить руководителя{% else %}Профиль руководителя{% endif %}</h1>
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+<form action="{% if create %}/profiles/new{% else %}/profiles/{{ current_id }}/edit{% endif %}" method="post" class="stack">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<section class="card stack">
+<h2>Основное</h2>
+<div class="grid">
+<label>Имя<input name="name" value="{{ data.name }}" required></label>
+{% if create %}<label>ID профиля<input name="id" value="{{ current_id }}" pattern="[a-z][a-z0-9_\-]{0,39}" placeholder="elena_ops" required></label>{% endif %}
+<label>Часовой пояс IANA<input name="timezone" value="{{ data.timezone|default('Europe/Moscow') }}" required></label>
+<label>Приоритеты <small>Один на строку</small><textarea name="goals" rows="4">{{ data.goals|default([])|join('\n') }}</textarea></label>
+<label>Стиль общения<textarea name="style" rows="4">{{ data.style }}</textarea></label>
+</div>
+</section>
+<section class="card stack">
+<h2>Полномочия</h2>
+<div class="grid">
+<label>Лимит разового внутреннего расхода, ₽<input name="expense_limit_rub" type="number" min="0" value="{{ data.authority.expense_limit_rub|default(0) }}" required></label>
+<label>Напоминать о поручении за N дней<input name="reminder_days" type="number" min="0" value="{{ data.reminder_days|default(2) }}" required></label>
+<label>VIP-отправители <small>Имя или e-mail, один на строку</small><textarea name="vip_senders" rows="3">{{ data.vip_senders|default([])|join('\n') }}</textarea></label>
+<label>Всегда ко мне <small>Категория или фраза из письма, одна на строку</small><textarea name="always_ask" rows="3">{{ data.always_ask|default([])|join('\n') }}</textarea></label>
+</div>
+</section>
+<section class="card stack">
+<h2>Часы стратегии</h2>
+{% for slot in data.protected_slots %}
+{% set i = loop.index0 %}
+<fieldset class="stack"><legend>{{ slot.title|default('Добавить блок', true) }}</legend>
+<label>Название<input name="title_{{ i }}" value="{{ slot.title|default('') }}"></label>
+<div class="grid">
+<label>Начало<input name="start_{{ i }}" type="time" value="{{ slot.start|default('') }}"></label>
+<label>Конец<input name="end_{{ i }}" type="time" value="{{ slot.end|default('') }}"></label>
+</div>
+<div class="days">{% for key,name in days.items() %}
+<label><input type="checkbox" name="weekdays_{{ i }}" value="{{ key }}"{% if key in slot.weekdays|default([]) %} checked{% endif %}>{{ name }}</label>
+{% endfor %}</div>
+{% if not loop.last %}<label class="inline"><input type="checkbox" name="delete_{{ i }}" value="1">Удалить блок</label>{% endif %}
+</fieldset>
+{% endfor %}
+</section>
+<section class="card stack">
+<h2>Допущения для метрик</h2>
+<div class="grid">
+{% for key,label in assumption_labels.items() %}<label>{{ label }}<input name="{{ key }}" type="number" min="0" max="1440" value="{{ data.time_assumptions[key] }}" required></label>{% endfor %}
+</div>
+</section>
+<div class="actions"><button class="primary">{% if create %}Создать профиль{% else %}Сохранить профиль{% endif %}</button></div>
+{% if create %}<p class="muted">Для уведомлений в Telegram добавьте личный chat_id и ID профиля в TELEGRAM_CHATS в .env.</p>{% endif %}
+</form>
+</div>
+{% endblock %}

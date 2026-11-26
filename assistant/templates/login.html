@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Вход · ИИ-помощник{% endblock %}
+{% block body %}
+<section class="login card stack">
+<h1>Вход на стенд</h1>
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+<form action="/login" method="post" class="stack">
+<label>Токен доступа<input name="token" type="password" required autocomplete="current-password"></label>
+<div><button class="primary">Войти</button></div>
+</form>
+</section>
+{% endblock %}

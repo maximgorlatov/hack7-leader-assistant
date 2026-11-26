@@ -126,11 +126,12 @@ def _mention(line: str, section: str, source: Source, day: date | None) -> Menti
     return Mention(text, owner.strip() if owner else None, due, note, bool(check and check[1] != ' '), source)
 
 
-def parse_protocol(text: str, file: str, *, year: int | None = None) -> Protocol:
+def parse_protocol(text: str, file: str, *, year: int | None = None,
+                   meeting_day: date | None = None) -> Protocol:
     lines = text.splitlines()
     title_index = next((i for i, line in enumerate(lines) if line.strip()), -1)
     title = lines[title_index].lstrip('# ').strip() if title_index >= 0 else Path(file).stem
-    iso_day = meeting_date(lines, Path(file).name, year)
+    iso_day = meeting_day.isoformat() if meeting_day else meeting_date(lines, Path(file).name, year)
     day = date.fromisoformat(iso_day) if iso_day else None
     section = ''
     ignored_level = None

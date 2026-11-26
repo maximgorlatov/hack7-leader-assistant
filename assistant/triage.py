@@ -133,6 +133,12 @@ class Triage:
             return MANAGEMENT
 
         text = normalize(f'{email.subject}\n{email.body}')
+        if any(normalize(sender) in (normalize(email.from_email), normalize(email.from_name))
+               for sender in self.profile.vip_senders):
+            return 'VIP-отправитель по профилю.'
+        if any(category_key(item) == category or normalize(item) in text
+               for item in self.profile.always_ask):
+            return 'Тема из списка «Всегда ко мне» в профиле.'
         for reason, pattern in APPROVAL_SIGNALS:
             if reason != MONEY and pattern.search(text):
                 return reason
@@ -174,18 +180,20 @@ class Triage:
         role = self.organization.sender_role(email, self.profile.id)
         amount = self._expense_amount(email, role)
         approval = self._needs_approval(email, role, expense_authorized=amount is not None)
+        saved = self.corrections.match(self.profile.id, email) if self.corrections is not None else None
         if approval is not None:
+            if saved is not None and saved.action == Action.ASK:
+                approval = f'{approval} {saved.reason}'
             return Decision(Action.ASK, approval, 'mandatory')
+        if saved is not None and saved.action == Action.ASK:
+            return self._decision(saved, 'correction')
         if amount is not None:
             return Decision(Action.AUTO, f'Расход {format_rub(amount)} в лимите профиля.',
                             'authority', expense_kopecks=amount)
 
         examples = ()
         if self.corrections is not None:
-            saved = self.corrections.find(self.profile.id, email)
             examples = self.corrections.recent(self.profile.id)
-            if saved is None:
-                saved = self.corrections.similar(email, examples)
             if saved is not None:
                 try:
                     return self._decision(saved, 'correction')

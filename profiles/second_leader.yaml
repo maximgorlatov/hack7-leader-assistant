@@ -16,7 +16,7 @@ channels:
   tasks: OneNote
   protocols: Outlook
 rhythm:
-  morning: '09:15'
+  morning: '08:30'
   weekly: Четверг, 16:30
 authority:
   expense_limit_rub: 5000
@@ -48,3 +48,8 @@ routing_rules:
     action: делегировать
     route: service
     reason: Назначить руководителя клиентского сервиса владельцем запроса.
+time_assumptions:
+  minutes_per_email: 2
+  minutes_per_meeting: 30
+  minutes_per_protocol: 15
+  delegated_meetings_per_week: 0

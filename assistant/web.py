@@ -1,0 +1,191 @@
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+from pathlib import Path
+from zoneinfo import ZoneInfoNotFoundError
+
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+from jinja2 import Environment, FileSystemLoader, select_autoescape
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import FormData
+
+from .profile import TimeAssumptions, WEEKDAYS
+from .profile_store import Profiles
+from .service import Service
+from .settings import Settings
+
+HOST, PORT = '127.0.0.1', 18081
+COOKIES = 'assistant_session'
+DAYS = dict(zip(WEEKDAYS, ('Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'), strict=True))
+ASSUMPTION_LABELS = {
+    'minutes_per_email': 'Минут на письмо',
+    'minutes_per_meeting': 'Минут на встречу',
+    'minutes_per_protocol': 'Минут на подготовку протокола',
+    'delegated_meetings_per_week': 'Делегированных встреч в неделю',
+}
+TEMPLATES = Environment(
+    loader=FileSystemLoader(Path(__file__).with_name('templates')),
+    autoescape=select_autoescape(['html']),
+)
+
+
+def form_values(data: dict) -> dict:
+    return {
+        **data, 'protected_slots': [*data.get('protected_slots', []), {}],
+        'authority': data.get('authority', {}),
+        'time_assumptions': {**vars(TimeAssumptions()), **data.get('time_assumptions', {})},
+    }
+
+
+def apply_form(data: dict, form: FormData, *, create: bool) -> dict:
+    def value(name: str) -> str:
+        return str(form.get(name, '')).strip()
+
+    data.update(name=value('name'), timezone=value('timezone'), style=value('style'))
+    if create:
+        data['id'] = value('id')
+    if not data['timezone']:
+        raise ValueError('Укажите часовой пояс, например Europe/Moscow.')
+    for key in ('goals', 'vip_senders', 'always_ask'):
+        data[key] = [line.strip() for line in value(key).splitlines() if line.strip()]
+    data.setdefault('authority', {})['expense_limit_rub'] = int(value('expense_limit_rub'))
+    data['reminder_days'] = int(value('reminder_days'))
+    data.setdefault('time_assumptions', {}).update({key: int(value(key)) for key in ASSUMPTION_LABELS})
+    slots = []
+    for index in range(len(data.get('protected_slots', [])) + 1):
+        if value(f'delete_{index}'):
+            continue
+        slot = {key: value(f'{key}_{index}') for key in ('title', 'start', 'end')}
+        weekdays = form.getlist(f'weekdays_{index}')
+        if any(slot.values()) or weekdays:
+            slots.append({**slot, 'weekdays': weekdays})
+    data['protected_slots'] = slots
+    return data
+
+
+def create_app(settings: Settings | None = None, *, lifespan=None) -> FastAPI:
+    settings = (settings or Settings.load()).active()
+    config = settings.env()
+    token = config.get('WEB_TOKEN') or ''
+    if not token:
+        raise ValueError('Задайте WEB_TOKEN в .env.')
+    secure = config.get('WEB_COOKIE_SECURE') == '1'
+    session = hmac.new(token.encode(), b'assistant-web-session', hashlib.sha256).hexdigest()
+    csrf = hmac.new(token.encode(), b'assistant-web-csrf', hashlib.sha256).hexdigest()
+    profiles = Profiles(settings)
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+    @app.middleware('http')
+    async def headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers['Cache-Control'] = 'no-store'
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        response.headers['Content-Security-Policy'] = "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        return response
+
+    def authenticated(request: Request) -> bool:
+        cookie = request.cookies.get(COOKIES, '').encode()
+        authorization = request.headers.get('Authorization', '').encode()
+        return hmac.compare_digest(cookie, session.encode()) or hmac.compare_digest(
+            authorization, b'Bearer ' + token.encode())
+
+    def render(template: str, *, status_code: int = 200, **values) -> HTMLResponse:
+        return HTMLResponse(TEMPLATES.get_template(template).render(
+            csrf=csrf, days=DAYS, assumption_labels=ASSUMPTION_LABELS, demo=settings.demo, **values),
+            status_code=status_code)
+
+    def profile_list() -> list:
+        return [profiles.get(profile_id) for profile_id in profiles.paths()]
+
+    def overview(profile_id: str | None) -> dict:
+        all_profiles = profile_list()
+        selected = profile_id or (all_profiles[0].id if all_profiles else None)
+        if selected not in {profile.id for profile in all_profiles}:
+            raise HTTPException(404, 'Профиль не найден')
+        service = Service(settings, selected)
+        return dict(profiles=all_profiles, profile=service.profile,
+                    metrics=service.metrics(), events=service.events())
+
+    @app.get('/login', response_class=HTMLResponse)
+    def login_form() -> HTMLResponse:
+        return render('login.html')
+
+    @app.post('/login', response_class=HTMLResponse)
+    async def login(request: Request):
+        async with request.form() as form:
+            password = str(form.get('token', ''))
+        if not hmac.compare_digest(password.encode(), token.encode()):
+            return render('login.html', status_code=401, error='Неверный токен.')
+        response = RedirectResponse('/', status_code=303)
+        response.set_cookie(COOKIES, session, httponly=True, secure=secure, samesite='strict', max_age=8 * 3600)
+        return response
+
+    @app.get('/', response_class=HTMLResponse)
+    def index(request: Request, profile: str | None = None):
+        if not authenticated(request):
+            return RedirectResponse('/login', status_code=303)
+        return render('index.html', **overview(profile))
+
+    @app.get('/dashboard', response_class=HTMLResponse)
+    def dashboard(request: Request, profile: str):
+        if not authenticated(request):
+            raise HTTPException(401)
+        return render('dashboard.html', **overview(profile))
+
+    def editor(data: dict, *, create: bool, status_code: int = 200, error: str = '') -> HTMLResponse:
+        return render('profile.html', status_code=status_code, data=form_values(data), create=create, error=error,
+                      current_id=data.get('id', ''), dataset_profile=settings.dataset_profile)
+
+    def editor_data(profile_id: str | None) -> dict:
+        try:
+            return profiles.template() if profile_id is None else profiles.data(profile_id)
+        except ValueError as exc:
+            raise HTTPException(404, 'Профиль не найден') from exc
+
+    @app.get('/profiles/new', response_class=HTMLResponse)
+    @app.get('/profiles/{profile_id}/edit', response_class=HTMLResponse)
+    def edit_page(request: Request, profile_id: str | None = None):
+        if not authenticated(request):
+            return RedirectResponse('/login', status_code=303)
+        return editor(editor_data(profile_id), create=profile_id is None)
+
+    def persist(profile_id: str | None, form: FormData):
+        data = editor_data(profile_id)
+        create = profile_id is None
+        try:
+            profile = profiles.save(apply_form(data, form, create=create), create=create)
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            message = 'Укажите корректный часовой пояс IANA.' if isinstance(exc, ZoneInfoNotFoundError) else str(exc)
+            return editor(data, create=create, status_code=422, error=message)
+        return RedirectResponse(f'/?profile={profile.id}', status_code=303)
+
+    @app.post('/profiles/new', response_class=HTMLResponse)
+    @app.post('/profiles/{profile_id}/edit', response_class=HTMLResponse)
+    async def save_profile(request: Request, profile_id: str | None = None):
+        if not authenticated(request):
+            raise HTTPException(401)
+        async with request.form() as form:
+            if not hmac.compare_digest(str(form.get('csrf', '')).encode(), csrf.encode()):
+                raise HTTPException(403)
+            return await run_in_threadpool(persist, profile_id, form)
+
+    return app
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description='Локальный веб-стенд')
+    parser.add_argument('--demo', action='store_true')
+    args = parser.parse_args()
+    try:
+        app = create_app(Settings.load(demo=args.demo))
+    except ValueError as exc:
+        parser.error(str(exc))
+    uvicorn.run(app, host=HOST, port=PORT)
+
+
+if __name__ == '__main__':
+    main()

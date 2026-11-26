@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="stack">
+<div class="bar">
+<h1>{{ profile.name }}</h1>
+<div class="actions">
+<a class="button" href="/profiles/{{ profile.id }}/edit">Настроить профиль</a>
+<a class="button primary" href="/profiles/new">Подключить нового руководителя</a>
+</div>
+</div>
+<nav aria-label="Профили">
+{% for person in profiles %}<a href="/?profile={{ person.id }}"{% if person.id == profile.id %} aria-current="page"{% endif %}>{{ person.name }}</a>{% endfor %}
+</nav>
+<div class="stack" id="dashboard">{% include "dashboard.html" %}</div>
+</div>
+<script>
+const dashboard = document.getElementById('dashboard');
+async function refresh() {
+  try {
+    const result = await fetch('/dashboard?profile={{ profile.id }}');
+    if (result.ok) {
+      const text = await result.text();
+      if (text !== dashboard.dataset.last) {
+        dashboard.innerHTML = text;
+        dashboard.dataset.last = text;
+      }
+    }
+  } catch {
+    // Следующий запрос обновит стенд после восстановления связи.
+  } finally {
+    setTimeout(refresh, 2500);
+  }
+}
+setTimeout(refresh, 2500);
+</script>
+{% endblock %}

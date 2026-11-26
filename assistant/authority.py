@@ -54,7 +54,7 @@ def record_expense(database: str | Path | sqlite3.Connection, profile_id: str, e
     payload = json.dumps(asdict(email), default=str, ensure_ascii=False, sort_keys=True)
     fingerprint = hashlib.sha256(payload.encode()).hexdigest()
     connection = nullcontext(database) if isinstance(database, sqlite3.Connection) else closing(sqlite3.connect(database))
-    with connection as db, db:
+    with connection as db, (nullcontext() if db.in_transaction else db):
         db.execute("""
             CREATE TABLE IF NOT EXISTS expense_approvals (
                 profile_id TEXT NOT NULL, email_id TEXT NOT NULL,

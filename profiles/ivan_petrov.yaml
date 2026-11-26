@@ -67,3 +67,8 @@ routing_rules:
   - categories: [приглашение]
     action: игнорировать
     reason: Неприоритетное приглашение.
+time_assumptions:
+  minutes_per_email: 2
+  minutes_per_meeting: 30
+  minutes_per_protocol: 15
+  delegated_meetings_per_week: 0
