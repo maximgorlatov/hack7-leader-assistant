@@ -10,7 +10,7 @@ class Deepgram:
 
     async def __call__(self, audio: bytes) -> str:
         if not self.key:
-            raise ValueError('Голосовые правки требуют DEEPGRAM_API_KEY. Можно отправить текст.')
+            raise ValueError('Для голосовых сообщений нужен DEEPGRAM_API_KEY. Можно отправить текст.')
         try:
             if self.client is None:
                 async with httpx.AsyncClient(timeout=30) as client:

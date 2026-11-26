@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
     created TEXT NOT NULL,
     content BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS retired_mail_artifacts (key TEXT PRIMARY KEY);
 '''
 ADDRESS = re.compile(r'[^\s@<>;,]+@[^\s@<>;,]+\.[^\s@<>;,]+')
 
@@ -78,14 +79,17 @@ def queue_event(db: sqlite3.Connection, key: str, title: str, start: datetime, e
 
 
 def materialize(db: sqlite3.Connection, directory: Path) -> None:
-    """Restore missing files from SQLite and publish the Outlook journal atomically."""
+    """Publish artifacts and the Outlook journal from the current SQLite queue."""
     with db:
         db.execute('BEGIN IMMEDIATE')
+        for (key,) in db.execute('SELECT key FROM retired_mail_artifacts'):
+            (directory / 'outbox' / f'{artifact_id(key)}.eml').unlink(missing_ok=True)
+        db.execute('DELETE FROM retired_mail_artifacts')
         journal = []
         for row in db.execute('SELECT * FROM artifacts ORDER BY rowid'):
             extension = 'eml' if row['folder'] == 'outbox' else 'ics'
             path = directory / row['folder'] / f'{artifact_id(row["key"])}.{extension}'
-            if not path.is_file():
+            if not path.is_file() or (row['kind'] == 'mail_delegated' and path.read_bytes() != row['content']):
                 atomic_write(path, row['content'])
             if extension == 'eml':
                 journal.append(json.dumps({

@@ -159,6 +159,12 @@ def _summary_fragments(path: Path, lines: list[str], title: str, day: str | None
         yield _Fragment(source, heading, _question_kind(line, heading))
 
 
+def protocol_sources(file: str, body: str, day: str) -> tuple[Source, ...]:
+    lines = body.splitlines()
+    title = next((line.lstrip('# ').strip() for line in lines if line.strip()), file)
+    return tuple(fragment.source for fragment in _summary_fragments(Path(file), lines, title, day))
+
+
 def _transcript_fragments(path: Path, title: str, day: str | None) -> Iterator[_Fragment]:
     chunk = []
     start = end = 0
@@ -201,12 +207,12 @@ def _protocols(root: Path, year: int | None) -> Iterator[_Fragment]:
 def _fragments(dataset: Path, protocols: Path, year: int | None) -> Iterator[_Fragment]:
     yield from _protocols(protocols, year)
     inbox = dataset / 'inbox.csv'
-    for email in read_inbox(inbox):
+    for email in read_inbox(inbox) if inbox.is_file() else ():
         text = f'{email.subject}\nОт: {email.from_name} <{email.from_email}>\nКому: {email.to}\n{email.body}'
         yield _Fragment(Source(str(inbox), 'email', None, email.received.isoformat(), email.id, text.strip()))
 
     tasks = dataset / 'tasks.csv'
-    for task in read_tasks(tasks):
+    for task in read_tasks(tasks) if tasks.is_file() else ():
         due = task.due.isoformat() if task.due is not None else None
         text = f'{task.title}\nИсполнитель: {task.owner}\nСрок: {due or "не указан"}\nСтатус: {task.status}'
         yield _Fragment(Source(str(tasks), 'task', None, due, task.id, text),
@@ -234,6 +240,10 @@ class Memory:
     def for_profile(self, profile: Profile | str) -> ProfileMemory:
         return ProfileMemory(self, _profile_id(profile))
 
+    def indexed(self, profile: Profile | str) -> bool:
+        return self._db.execute('SELECT 1 FROM memory_profiles WHERE profile_id=?',
+                                (_profile_id(profile),)).fetchone() is not None
+
     @contextmanager
     def _snapshot(self) -> Iterator[None]:
         with self._db:
@@ -244,7 +254,8 @@ class Memory:
               *, protocol_year: int | None = None) -> dict[str, int]:
         profile_id = _profile_id(profile)
         dataset = Path(dataset).resolve()
-        organization = Organization.load(dataset / 'org_structure.csv')
+        source = dataset / 'org_structure.csv'
+        organization = Organization.load(source) if source.is_file() else Organization(())
         fragments = list(_fragments(dataset, Path(protocols).resolve(), protocol_year))
         vectors = []
         for offset in range(0, len(fragments), _BATCH_SIZE):
@@ -273,7 +284,8 @@ class Memory:
                              (profile_id, self.embeddings.name, dimension))
         return counts
 
-    def search(self, profile: Profile | str, query: str, k: int = 5) -> list[SearchHit]:
+    def search(self, profile: Profile | str, query: str, k: int = 5, *,
+               kinds: tuple[str, ...] = (), extra: tuple[Source, ...] = ()) -> list[SearchHit]:
         profile_id = _profile_id(profile)
         if k < 0:
             raise ValueError('k должно быть неотрицательным')
@@ -282,25 +294,32 @@ class Memory:
         with self._snapshot():
             config = self._db.execute('SELECT provider, dimension FROM memory_profiles WHERE profile_id = ?',
                                       (profile_id,)).fetchone()
-            if config is None or not config['dimension']:
-                return []
-            if config['provider'] != self.embeddings.name:
+            if config and config['dimension'] and config['provider'] != self.embeddings.name:
                 raise EmbeddingError('Для этого провайдера нужно переиндексировать профиль')
             rows = self._db.execute('SELECT * FROM memory_fragments WHERE profile_id = ? ORDER BY seq',
                                     (profile_id,)).fetchall()
 
+        rows = [row for row in rows if not kinds or row['kind'] in kinds]
+        extra = tuple(source for source in extra if not kinds or source.kind in kinds)
+        if not rows and not extra:
+            return []
         vector, = validate_vectors(self.embeddings.embed([query], 'query'), 1)
-        if len(vector) != config['dimension']:
+        if rows and len(vector) != config['dimension']:
             raise EmbeddingError('Размерность запроса отличается от индекса. Переиндексируйте профиль.')
         if not any(vector):
             return []
         vector_format = struct.Struct(f'<{len(vector)}f')
-        scored = []
-        for row in rows:
-            score = sum(a * b for a, b in zip(vector, vector_format.unpack(row['vector']), strict=True))
-            scored.append((score, row))
-        ranked = sorted(scored, key=lambda item: -item[0])[:k]
-        return [SearchHit(score, _source(row)) for score, row in ranked]
+        candidates = [(_source(row), vector_format.unpack(row['vector'])) for row in rows]
+        for offset in range(0, len(extra), _BATCH_SIZE):
+            sources = extra[offset:offset + _BATCH_SIZE]
+            batch = [_Fragment(source).embedding_text() for source in sources]
+            vectors = validate_vectors(self.embeddings.embed(batch, 'doc'), len(batch))
+            if any(len(row) != len(vector) for row in vectors):
+                raise EmbeddingError('Размерность фрагмента отличается от запроса')
+            candidates.extend(zip(sources, vectors, strict=True))
+        hits = [SearchHit(sum(a * b for a, b in zip(vector, candidate, strict=True)), source)
+                for source, candidate in candidates]
+        return sorted(hits, key=lambda hit: -hit.score)[:k]
 
 
 @dataclass(frozen=True)

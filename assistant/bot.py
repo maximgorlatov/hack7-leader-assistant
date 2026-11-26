@@ -5,17 +5,21 @@ import asyncio
 import hashlib
 import logging
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from datetime import datetime, timedelta
 from html import escape
 
 from telegram import Bot, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.constants import ChatType, ParseMode
-from telegram.error import RetryAfter
+from telegram.constants import ChatAction as TelegramAction, ChatType, ParseMode
+from telegram.error import RetryAfter, TelegramError
 from telegram.ext import (
     Application, CallbackQueryHandler, CommandHandler, ContextTypes, Defaults, MessageHandler, filters,
 )
 
+from .chat import answer_question
+from .mail_groups import copies_label
 from .morning import render_telegram_html
+from .providers import ChatProvider, chat_providers
 from .service import Draft, Service
 from .settings import Settings
 from .voice import Deepgram
@@ -50,10 +54,18 @@ async def _text(bot: Bot, chat: int, text: str, *, markup=None) -> None:
         if boundary > 1900:
             split = text.rfind('\n', 1, 1900)
             boundary = split + 1 if split >= 0 else 1900
-        chunks.append(escape(text[:boundary]))
+        chunks.append(escape(text[:boundary], quote=False))
         text = text[boundary:]
     for index, part in enumerate(chunks):
-        await _send(bot, chat, part, reply_markup=markup if index == len(chunks) - 1 else None)
+        await _send(bot, chat, part, parse_mode=ParseMode.HTML,
+                    reply_markup=markup if index == len(chunks) - 1 else None)
+
+
+async def _typing(bot: Bot, chat: int) -> None:
+    while True:
+        with suppress(TelegramError):
+            await bot.send_chat_action(chat, TelegramAction.TYPING)
+        await asyncio.sleep(4)
 
 
 async def send_plan(bot: Bot, chat: int, service: Service) -> None:
@@ -66,7 +78,8 @@ async def send_plan(bot: Bot, chat: int, service: Service) -> None:
             [_button('Утвердить', f'm:approve:{key}'), _button('Отклонить', f'm:reject:{key}')],
             [_button('Делегировать…', f'm:delegate:{key}'), _button('Поправить', f'm:edit:{key}')],
         ])
-        await _text(bot, chat, f'{mail.id} · {mail.subject}\n{mail.from_name} · {mail.from_email}\n'
+        copies = copies_label(plan.approval_counts.get(mail.id, 1))
+        await _text(bot, chat, f'{mail.id} · {mail.subject}{copies}\n{mail.from_name} · {mail.from_email}\n'
                     f'{decision.reason}\n\n{mail.body}', markup=buttons)
 
 
@@ -96,9 +109,11 @@ def metrics_text(metrics: dict) -> str:
 
 
 class TelegramUI:
-    def __init__(self, settings: Settings, transcribe: Transcribe) -> None:
+    def __init__(self, settings: Settings, transcribe: Transcribe,
+                 providers: tuple[ChatProvider, ...] | None = None) -> None:
         self.settings = settings
         self.transcribe = transcribe
+        self.providers = chat_providers(settings.env()) if providers is None else providers
 
     async def service(self, update: Update) -> Service | None:
         chat = update.effective_chat
@@ -114,9 +129,28 @@ class TelegramUI:
         if service is None or update.effective_message is None:
             return
         chat = update.effective_chat.id
-        command = update.effective_message.text.split()[0].split('@')[0].lower()
-        if command == '/plan':
+        name, *arguments = update.effective_message.text.split(maxsplit=1)
+        command = name.split('@')[0].lower()
+        if command == '/start':
+            await _text(context.bot, chat,
+                        f'Здравствуйте! Я ИИ-помощник руководителя ({service.profile.name}). '
+                        'Каждое утро присылаю план дня, выношу спорные письма на решение, '
+                        'готовлю протоколы встреч на утверждение.\n\n'
+                        'Задайте вопрос текстом, голосом или через /ask.\n'
+                        '/reset — начать диалог заново\n'
+                        '/plan — план на сегодня\n/protocol — протоколы на утверждение\n'
+                        '/metrics — сколько времени сэкономлено\n/profile — мои правила')
             await send_plan(context.bot, chat, service)
+        elif command == '/plan':
+            await send_plan(context.bot, chat, service)
+        elif command == '/ask':
+            if arguments:
+                await self._ask(context.bot, chat, service, arguments[0])
+            else:
+                await _text(context.bot, chat, 'Напишите вопрос после /ask. Например, /ask что у меня срочного сегодня?')
+        elif command == '/reset':
+            await asyncio.to_thread(service.reset_chat)
+            await _text(context.bot, chat, 'История диалога и неподтверждённые предложения очищены.')
         elif command == '/metrics':
             await _text(context.bot, chat, metrics_text(await asyncio.to_thread(service.metrics)))
         elif command == '/protocol':
@@ -139,6 +173,24 @@ class TelegramUI:
         message = await _send(bot, chat, escape(prompt), reply_markup=ForceReply(selective=True))
         context.chat_data['edit'] = (*intent, message.message_id)
 
+    async def _ask(self, bot: Bot, chat: int, service: Service, question: str) -> None:
+        question = question.strip()
+        if not question or len(question) > 6000:
+            await _text(bot, chat, 'Отправьте вопрос длиной до 6000 символов.')
+            return
+        typing = asyncio.create_task(_typing(bot, chat))
+        try:
+            reply = await asyncio.to_thread(answer_question, service, question, self.providers)
+        finally:
+            typing.cancel()
+            with suppress(asyncio.CancelledError):
+                await typing
+        await _text(bot, chat, reply.text)
+        if reply.proposal is not None:
+            item, preview = reply.proposal
+            keyboard = InlineKeyboardMarkup([[_button('Подтвердить', f'a:confirm:{item}:{_scope(service)}')]])
+            await _text(bot, chat, preview, markup=keyboard)
+
     async def callback(self, update: Update, context: Context) -> None:
         query = update.callback_query
         service = await self.service(update)
@@ -153,7 +205,11 @@ class TelegramUI:
             return
         item = int(key)
         try:
-            if kind == 'm' and operation == 'edit':
+            if kind == 'a':
+                result = await asyncio.to_thread(service.confirm_chat_action, item)
+                await query.edit_message_reply_markup(reply_markup=None)
+                await _text(context.bot, chat, result)
+            elif kind == 'm' and operation == 'edit':
                 await self._prompt(context.bot, chat, context, ('mail', item, 0, scope),
                                    'Напишите правило: «в сводку», «всегда ко мне», «игнорировать», '
                                    '«авто» или «делегировать sales». Комментарий можно добавить после |.')
@@ -179,13 +235,13 @@ class TelegramUI:
     async def edit(self, update: Update, context: Context) -> None:
         service = await self.service(update)
         message = update.effective_message
-        if service is None or message is None or not (intent := context.chat_data.get('edit')):
+        if service is None or message is None:
             return
-        kind, item, version, scope, prompt_id = intent
-        if scope != _scope(service):
+        intent = context.chat_data.get('edit')
+        if intent and intent[3] != _scope(service):
             context.chat_data.pop('edit', None)
-            return
-        if message.reply_to_message and message.reply_to_message.message_id != prompt_id:
+            intent = None
+        if intent and message.reply_to_message and message.reply_to_message.message_id != intent[4]:
             return
         chat = update.effective_chat.id
         try:
@@ -196,6 +252,10 @@ class TelegramUI:
                 text = await self.transcribe(bytes(await audio.download_as_bytearray()))
             else:
                 text = message.text.strip()
+            if intent is None:
+                await self._ask(context.bot, chat, service, text)
+                return
+            kind, item, version, _, _ = intent
             if kind == 'protocol':
                 draft, rule = await asyncio.to_thread(service.edit_protocol, item, version, text)
                 await _text(context.bot, chat, f'Запомнил правило для следующих протоколов.\n{rule}')
@@ -267,9 +327,10 @@ def build_application(settings: Settings, transcribe: Transcribe | None = None) 
 
     app = (Application.builder().token(token).defaults(Defaults(parse_mode=ParseMode.HTML))
            .post_init(start).post_stop(stop).post_shutdown(stop).build())
-    app.add_handler(CommandHandler(['plan', 'metrics', 'protocol', 'profile'], ui.command))
+    app.add_handler(CommandHandler(['start', 'plan', 'metrics', 'protocol', 'profile', 'ask', 'reset'], ui.command))
     app.add_handler(CallbackQueryHandler(
-        ui.callback, pattern=r'^(?:m:(?:approve|reject|delegate|edit):\d+|p:(?:approve|edit):\d+:\d+):[0-9a-f]{10}$'))
+        ui.callback, pattern=r'^(?:m:(?:approve|reject|delegate|edit):\d+|p:(?:approve|edit):\d+:\d+'
+                             r'|a:confirm:\d+):[0-9a-f]{10}$'))
     app.add_handler(MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.VOICE, ui.edit))
     app.add_error_handler(report_error)
     return app

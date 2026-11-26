@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import runpy
+import subprocess
 import tempfile
 from dataclasses import asdict, dataclass
 from math import sqrt
@@ -16,6 +18,8 @@ from .models import Action, Email, Person, Proposal, category_key, normalize
 from .profile import Profile
 
 CODEX_LIB = Path('/home/max/bin/codex_lib.py')
+CLAUDE_BIN = Path('/home/max/.local/bin/claude')
+CLAUDE_MODEL = 'claude-sonnet-5'
 
 
 @dataclass(frozen=True)
@@ -38,6 +42,10 @@ class TriageProvider(Protocol):
     name: str
 
     def classify(self, request: TriageRequest) -> Proposal: ...
+
+
+class ChatProvider(Protocol):
+    def respond(self, prompt: str) -> str: ...
 
 
 class ProviderError(RuntimeError):
@@ -142,21 +150,79 @@ class CodexProvider:
         self.model = model
         self._ask = None
 
-    def classify(self, request: TriageRequest) -> Proposal:
+    def respond(self, prompt: str) -> str:
         try:
             if self._ask is None:
                 self._ask = runpy.run_path(str(self.path))['ask']
             with tempfile.TemporaryDirectory(prefix='.codex-triage-', dir=Path.cwd()) as workspace:
                 result = self._ask(
-                    build_prompt(request), tools=False, search=False, net=False,
+                    prompt, tools=False, search=False, net=False,
                     timeout=self.timeout, workspace=Path(workspace),
                     **({'model': self.model} if self.model else {}),
                 )
-            if not result.ok:
-                raise ProviderError('codex_lib не вернул результат классификации')
-            return parse_proposal(result.text)
-        except (OSError, TypeError, ValueError, KeyError, AttributeError) as exc:
-            raise ProviderError(f'Не удалось получить корректный ответ codex_lib ({type(exc).__name__})') from exc
+            if not result.ok or not isinstance(result.text, str) or not result.text.strip():
+                raise ProviderError('Codex не вернул ответ')
+            return result.text.strip()
+        except (subprocess.SubprocessError, OSError, TypeError, ValueError, KeyError, AttributeError) as exc:
+            raise ProviderError(f'Сбой Codex ({type(exc).__name__})') from exc
+
+    def classify(self, request: TriageRequest) -> Proposal:
+        return _classify(self, request)
+
+
+class ClaudeProvider:
+    name = 'claude'
+
+    def __init__(self, binary: str | Path = CLAUDE_BIN, *, model: str = CLAUDE_MODEL, timeout: int = 60) -> None:
+        self.binary = str(binary)
+        self.model = model
+        self.timeout = timeout
+
+    def respond(self, prompt: str) -> str:
+        # The CLI uses the bot account's login. Keep application secrets out of the child process.
+        env = {key: value for key, value in os.environ.items()
+               if key in {'HOME', 'PATH', 'LANG', 'USER', 'LOGNAME', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+                          'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY'} or key.startswith('LC_')}
+        command = [self.binary, '-p', '--model', self.model, '--tools', '',
+                   '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+                   '--setting-sources', '', '--disable-slash-commands', '--no-session-persistence',
+                   '--output-format', 'json']
+        try:
+            with tempfile.TemporaryDirectory(prefix='assistant-claude-') as workspace:
+                result = subprocess.run(command, cwd=workspace, input=prompt, capture_output=True,
+                                        encoding='utf-8', timeout=self.timeout, env=env)
+            data = json.loads(result.stdout or '{}')
+            if result.returncode or data.get('is_error') or not isinstance(text := data.get('result'), str):
+                raise ProviderError('Claude не вернул ответ')
+            if not text.strip():
+                raise ProviderError('Claude вернул пустой ответ')
+            return text.strip()
+        except (subprocess.SubprocessError, OSError, ValueError, AttributeError) as exc:
+            raise ProviderError(f'Сбой Claude ({type(exc).__name__})') from exc
+
+    def classify(self, request: TriageRequest) -> Proposal:
+        return _classify(self, request)
+
+
+def _classify(provider: ChatProvider, request: TriageRequest) -> Proposal:
+    try:
+        return parse_proposal(provider.respond(build_prompt(request)))
+    except (TypeError, ValueError, KeyError, AttributeError) as exc:
+        raise ProviderError(f'Некорректный ответ классификации ({type(exc).__name__})') from exc
+
+
+def chat_providers(settings: dict) -> tuple[ChatProvider, ...]:
+    codex = CodexProvider(settings.get('CODEX_LIB_PATH') or CODEX_LIB, model=settings.get('MODEL_NAME') or None)
+    name = settings.get('CHAT_PROVIDER') or 'claude'
+    if name == 'claude':
+        return _claude(settings), codex
+    if name == 'codex':
+        return (codex,)
+    raise ValueError(f'Неизвестный CHAT_PROVIDER {name!r}')
+
+
+def _claude(settings: dict) -> ClaudeProvider:
+    return ClaudeProvider(settings.get('CLAUDE_BIN') or CLAUDE_BIN, model=settings.get('CLAUDE_MODEL') or CLAUDE_MODEL)
 
 
 def parse_proposal(response: str) -> Proposal:
@@ -200,6 +266,8 @@ def make_provider(name: str, settings: dict | None = None) -> TriageProvider:
     if name == 'codex':
         return CodexProvider(settings.get('CODEX_LIB_PATH') or CODEX_LIB,
                              model=settings.get('MODEL_NAME') or None)
+    if name == 'claude':
+        return _claude(settings)
     if name == 'compatible':
         return CompatibleProvider(settings.get('MODEL_BASE_URL') or '',
                                   settings.get('MODEL_NAME') or '', settings.get('MODEL_API_KEY') or '')

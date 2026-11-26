@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import date
 from pathlib import Path
@@ -99,8 +100,11 @@ class MatchReview:
 
 
 class Registry:
-    def __init__(self, database: str | Path, profile: Profile, embeddings: Embeddings) -> None:
-        self.db = sqlite3.connect(database)
+    def __init__(self, database: str | Path | sqlite3.Connection, profile: Profile, embeddings: Embeddings) -> None:
+        if isinstance(database, sqlite3.Connection) and database.in_transaction:
+            raise ValueError('Откройте реестр до начала транзакции.')
+        self._owns_db = not isinstance(database, sqlite3.Connection)
+        self.db = sqlite3.connect(database) if self._owns_db else database
         self.db.executescript(_SCHEMA)
         self.profile = profile
         self.embeddings = embeddings
@@ -109,7 +113,17 @@ class Registry:
         return self
 
     def __exit__(self, exc_type, exc, traceback) -> None:
-        self.db.close()
+        if self._owns_db:
+            self.db.close()
+
+    @contextmanager
+    def _write(self):
+        if self.db.in_transaction:
+            yield
+        else:
+            with self.db:
+                self.db.execute('BEGIN IMMEDIATE')
+                yield
 
     def _mentions(self, as_of: date | None = None) -> list[tuple[str, Mention]]:
         cutoff = as_of.isoformat() if as_of else None
@@ -148,8 +162,7 @@ class Registry:
         if links.keys() - {mention.source.locator for mention in protocol.mentions}:
             raise ValueError('Ручная связь указывает на отсутствующую строку протокола')
         profile_id = self.profile.id
-        with self.db:
-            self.db.execute('BEGIN IMMEDIATE')
+        with self._write():
             existing = self.db.execute(
                 'SELECT fingerprint FROM assignment_protocols WHERE profile_id=? AND file=?',
                 (profile_id, protocol.file),
@@ -224,8 +237,7 @@ class Registry:
         ))
 
     def dispatch(self, file: str, today: date) -> tuple[Notice, ...]:
-        with self.db:
-            self.db.execute('BEGIN IMMEDIATE')
+        with self._write():
             approved = self.db.execute(
                 'SELECT 1 FROM assignment_protocols WHERE profile_id=? AND file=?',
                 (self.profile.id, file),

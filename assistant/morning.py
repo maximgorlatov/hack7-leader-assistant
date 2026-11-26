@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import argparse
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from html import escape
 from pathlib import Path
@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from .corrections import Corrections
 from .embeddings import HashEmbeddings
+from .mail_groups import copies_label, mail_key
 from .models import DATASET, DEFAULT_PROFILE, Action, Email, Organization, category_key, read_inbox
 from .profile import Profile, load_profile
 from .registry import Assignment, Registry
@@ -44,6 +45,7 @@ class MorningPlan:
     overdue: tuple[Task, ...]
     recurring: tuple[Assignment, ...] = ()
     leader_tasks: tuple[TaskRecord, ...] = ()
+    approval_counts: dict[str, int] = field(default_factory=dict)
 
 
 def _ics_text(value: str) -> str:
@@ -62,7 +64,11 @@ def _ics_datetime(key: str, value: str, timezone: ZoneInfo) -> tuple[datetime, b
 
 
 def read_calendar(path: str | Path, timezone: ZoneInfo) -> tuple[Event, ...]:
-    raw = Path(path).read_text(encoding='utf-8-sig')
+    return parse_calendar(Path(path).read_text(encoding='utf-8-sig'), timezone)
+
+
+def parse_calendar(raw: str, timezone: ZoneInfo) -> tuple[Event, ...]:
+    raw = raw.replace('\r\n', '\n').replace('\r', '\n')
     events = []
     fields = None
     nested = 0
@@ -144,9 +150,19 @@ def build_plan(today: date, profile: Profile, calendar: str | Path | None, tasks
             if block.start < event.end and event.start < block.end:
                 conflicts.append((block, event))
 
-    ask = {email.id: decision for email, decision in triaged if decision.action == Action.ASK}
-    approvals = tuple((email, ask[email.id]) for email in
-                      pending_mail([email for email, _ in triaged if email.id in ask], today, profile, resolved or set()))
+    decisions = {email.id: decision for email, decision in triaged}
+    groups: dict[tuple[str, str, str], list[Email]] = {}
+    for email in pending_mail([email for email, _ in triaged], today, profile, resolved or set()):
+        groups.setdefault(mail_key(email), []).append(email)
+    approvals = []
+    counts = {}
+    for group in groups.values():
+        email = next((item for item in group if decisions[item.id].action == Action.ASK), None)
+        if email is not None:
+            approvals.append((email, decisions[email.id]))
+            counts[email.id] = len(group)
+    approvals.sort(key=lambda item: item[0].received.replace(
+        tzinfo=item[0].received.tzinfo or profile.timezone))
     snapshot = read_tasks(tasks) if tasks else ()
     leader_tasks = owned_open(snapshot, profile.name)
     overdue = [Task(task.title, task.owner, task.due) for task in overdue_by_date(snapshot, today)]
@@ -162,7 +178,8 @@ def build_plan(today: date, profile: Profile, calendar: str | Path | None, tasks
     recurring.sort(key=lambda task: (-task.meeting_count, task.deadline[0] or date.max, task.title))
     return MorningPlan(today, profile.name, tuple(meetings),
                        tuple(sorted(protected, key=lambda event: event.start)), tuple(conflicts),
-                       approvals, tuple(sorted(overdue, key=lambda task: task.due)), tuple(recurring), leader_tasks)
+                       tuple(approvals), tuple(sorted(overdue, key=lambda task: task.due)),
+                       tuple(recurring), leader_tasks, counts)
 
 
 def render_telegram_html(plan: MorningPlan) -> tuple[str, ...]:
@@ -208,7 +225,8 @@ def render_telegram_html(plan: MorningPlan) -> tuple[str, ...]:
         f'Конфликт: «{block.title}» пересекается с «{event.title}».' for block, event in plan.conflicts
     ])
     group('Ждут вашего решения', [
-        f'{email.id} · {email.subject} — {decision.reason}' for email, decision in plan.approvals
+        f'{email.id} · {email.subject}{copies_label(plan.approval_counts.get(email.id, 1))} — {decision.reason}'
+        for email, decision in plan.approvals
     ])
     group('Ваши открытые задачи', [
         f'{task.due or "без срока"} · {task.title}' for task in plan.leader_tasks
