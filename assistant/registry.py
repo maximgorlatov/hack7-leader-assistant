@@ -79,6 +79,10 @@ class Assignment:
     def active(self) -> bool:
         return self.closed_on is None and not self.mentions[-1].completed
 
+    def overdue(self, today: date) -> bool:
+        due, _ = self.deadline
+        return self.active and due is not None and due < today
+
 
 @dataclass(frozen=True)
 class Notice:

@@ -1,3 +1,55 @@
+# Доработка /ask
+
+Патч подготовлен к коммиту `dc640ec` проекта `Хакатон/app`. Патч и изменённые файлы находятся в рабочей папке.
+
+- Telegram выводит короткое резюме и список с выделенной сутью каждого пункта. Claude получает правила через `--system-prompt`. Обработка ответа преобразует заголовки и выделение Markdown, а также нумерацию в одной строке. Telegram получает только безопасную разметку и до 900 символов основного ответа.
+- План и чат считают активную задачу просроченной, если её срок раньше даты сервиса. На 08.12 задачи `t001` и `t007` ещё в сроке. Срок на текущий день также не считается просроченным.
+- Чат передаёт компактные данные профиля, календаря и поручений. Текст письма ограничен 300 символами, реплика истории — 600. Поиск по протоколам возвращает до пяти фрагментов с источниками. Для чата Claude запускается с `--max-turns 1`, отключёнными инструментами и таймаутом 60 с.
+
+Прошёл **91 тест** против 88 на исходном коммите. Проверены разметка сообщения `/ask`, совпадение просрочки с планом, повтор индикатора набора каждые 4 с и режим запуска Claude. Тесты подтверждения кнопкой, порогов полномочий и склейки повторов прошли. Разбор писем в режиме `rules-only` с `--split leave-one-template-out` дал **77/80** до и после патча, без нарушений правил обязательного подтверждения.
+
+## Замер скорости
+
+Для одного и того же вопроса «Что у меня срочного сегодня?» на чистом демо-состоянии суммарный объём системных инструкций и данных снизился с **19 044 до 15 392 символов** и с **27 816 до 23 543 байт** UTF-8. Это сокращение на 19% по символам и на 15% по байтам. В живом прогоне из задания ответы заняли 39 и 20 с. Бинарник `/home/max/.local/bin/claude` недоступен из песочницы, поэтому достижение цели 15 с остаётся проверить на хосте бота.
+
+Выполните из корня `app` на `dc640ec` и повторите после применения патча. Укажите тот же Sonnet, что и в Telegram. Команда использует отдельное состояние, задаёт один и тот же вопрос дважды и выводит время каждого ответа.
+
+```bash
+CLAUDE_BIN=/home/max/.local/bin/claude CLAUDE_MODEL=sonnet .venv/bin/python - <<'PY'
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import perf_counter
+
+from assistant.chat import answer_question, build_chat_prompt
+from assistant.providers import ClaudeProvider
+from assistant.service import Service
+from assistant.settings import Settings
+
+question = 'Что у меня срочного сегодня?'
+with TemporaryDirectory(prefix='ask-bench-', dir=Path.cwd()) as workspace:
+    root = Path(workspace)
+    settings = Settings(env_file=root / 'unused.env', state=root / 'state', demo=True)
+    service = Service(settings, 'p01')
+    service.plan()
+    prompt = build_chat_prompt(service, question)
+    print(f'Запрос: {len(prompt)} символов, {len(prompt.encode("utf-8"))} байт')
+    provider = ClaudeProvider(os.environ['CLAUDE_BIN'], model=os.environ['CLAUDE_MODEL'])
+    for attempt in (1, 2):
+        service.reset_chat()
+        start = perf_counter()
+        reply = answer_question(service, question, (provider,))
+        seconds = perf_counter() - start
+        if reply.text.startswith('Модель сейчас не смогла ответить.'):
+            raise SystemExit(f'Попытка {attempt} завершилась ошибкой за {seconds:.2f} с')
+        print(f'Попытка {attempt}: {seconds:.2f} с')
+PY
+```
+
+В Telegram проверьте внешний вид ответа `/ask`, индикатор набора во время длинного запроса и кнопку подтверждения на запросе с действием.
+
+---
+
 # Отчёт по Telegram-боту и веб-стенду
 
 Патч подготовлен к `app` на коммите `cc993f6`. Исходный каталог «Хакатон» использовался для чтения. Код, тесты и документация находятся в рабочей папке.

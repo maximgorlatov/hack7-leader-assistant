@@ -19,7 +19,7 @@ from .mail_groups import copies_label, mail_key
 from .memory import Memory, Source, protocol_sources
 from .metrics import closure_stats
 from .models import Action, Email, Organization, Person, Proposal, normalize, read_inbox
-from .morning import MorningPlan, build_plan, parse_calendar
+from .morning import Event, MorningPlan, build_plan, parse_calendar
 from .profile_store import Profiles
 from .protocol_edit import apply_rules, followups, revised
 from .protocols import Mention, Protocol, parse_protocol
@@ -107,6 +107,18 @@ def _decision(row: sqlite3.Row) -> Decision:
 
 def _decision_priority(decision: Decision) -> int:
     return 2 if decision.source == 'mandatory' else int(decision.action == Action.ASK)
+
+
+def _chat_excerpt(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + '…'
+
+
+def _chat_event(event: Event) -> dict:
+    return {'title': event.title, 'start': event.start, 'end': event.end, 'all_day': event.all_day}
+
+
+def _chat_source(source: Source) -> dict:
+    return {'file': source.file, 'meeting': source.meeting, 'date': source.date, 'locator': source.locator}
 
 
 @dataclass(frozen=True)
@@ -355,14 +367,15 @@ class Service:
                                                                            item[1] is not None))
                 pending = finished is None and decision.action == Action.ASK
                 mail.append({
-                    'id': email.id, 'copies': [item.id for item in group], 'received': email.received.isoformat(),
+                    'id': email.id, 'received': email.received.isoformat(),
+                    **({'copies': [item.id for item in group]} if len(group) > 1 else {}),
                     'from': f'{email.from_name} <{email.from_email}>', 'subject': email.subject,
-                    'body': email.body[:3000], 'category': email.category, 'pending': pending,
+                    'body': _chat_excerpt(' '.join(email.body.split()), 300), 'pending': pending,
                     'processed': row is not None,
                     'decision': decision.action, 'reason': decision.reason,
-                    'resolution': finished['resolution'] if finished is not None else None,
-                    'assignee': decision.assignee.name if decision.assignee else None,
-                    'can_delegate': pending and row is not None and _decision(row).action == Action.ASK,
+                    **({'resolution': finished['resolution']} if finished is not None else {}),
+                    **({'assignee': decision.assignee.name} if decision.assignee else {}),
+                    'can_delegate': pending and row is not None,
                     'can_reply': (row is not None and bool(ADDRESS.fullmatch(email.from_email))
                                   and not (finished is not None and finished['resolution'] == 'reply')),
                 })
@@ -371,7 +384,7 @@ class Service:
             plan = self._build_plan(today, db, triaged, assignments)
             approved = db.execute("SELECT id, meeting_day, body FROM drafts WHERE status='approved' AND meeting_day<=?",
                                   (today.isoformat(),)).fetchall()
-            history = [dict(row) for row in db.execute(
+            history = [{'role': row['role'], 'body': _chat_excerpt(row['body'], 600)} for row in db.execute(
                 'SELECT role, body FROM (SELECT id, role, body FROM conversation ORDER BY id DESC LIMIT 10) ORDER BY id'
             )]
             routes = triage.routes
@@ -392,14 +405,24 @@ class Service:
         snapshot = read_tasks(task_file) if task_file.is_file() else ()
         people = {person.id: person.name for person in self.organization().people}
         return {
-            'profile': asdict(self.profile), 'date': today,
-            'day_plan': {key: getattr(plan, key) for key in ('meetings', 'protected', 'conflicts')},
-            'mail': mail, 'tasks': [{**asdict(task), 'overdue': task.overdue(today)}
+            'profile': {key: getattr(self.profile, key) for key in (
+                'name', 'goals', 'style', 'timezone', 'expense_limit_rub',
+                'never_without_confirmation', 'allowed_without_confirmation',
+            )},
+            'date': plan.today,
+            'day_plan': {
+                **{key: [_chat_event(event) for event in getattr(plan, key)] for key in ('meetings', 'protected')},
+                'conflicts': [{'protected': block.title, 'meeting': event.title, 'start': event.start}
+                              for block, event in plan.conflicts],
+            },
+            'mail': mail, 'tasks': [{'id': task.id, 'title': task.title, 'owner': task.owner,
+                                     'due': task.due, 'overdue': task.overdue_by_date(today)}
                                     for task in snapshot if task.active],
             'assignments': [{'id': task.id, 'title': task.title, 'owner': people.get(task.owner, task.owner),
-                             'deadline': task.deadline, 'overdue': bool(task.deadline[0] and task.deadline[0] < today),
-                             'source': task.mentions[-1].source} for task in assignments],
-            'protocols': [asdict(hit.source) for hit in hits if hit.score > 0],
+                             'deadline': task.deadline, 'overdue': task.overdue(today),
+                             'source': _chat_source(task.mentions[-1].source)} for task in assignments],
+            'protocols': [{**_chat_source(hit.source), 'fragment': hit.source.fragment}
+                          for hit in hits if hit.score > 0],
             'history': history,
             'people': people,
             'routes': {key: person.id for key, person in routes.items()},

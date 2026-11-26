@@ -185,7 +185,7 @@ class TelegramUI:
             typing.cancel()
             with suppress(asyncio.CancelledError):
                 await typing
-        await _text(bot, chat, reply.text)
+        await _send(bot, chat, reply.text, parse_mode=ParseMode.HTML)
         if reply.proposal is not None:
             item, preview = reply.proposal
             keyboard = InlineKeyboardMarkup([[_button('Подтвердить', f'a:confirm:{item}:{_scope(service)}')]])

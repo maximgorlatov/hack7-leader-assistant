@@ -173,7 +173,7 @@ def build_plan(today: date, profile: Profile, calendar: str | Path | None, tasks
         if task.meeting_count > 1:
             recurring.append(task)
         due, _ = task.deadline
-        if due is not None and due < today:
+        if task.overdue(today):
             overdue.append(Task(task.title, task.owner or 'исполнитель не указан', due))
     recurring.sort(key=lambda task: (-task.meeting_count, task.deadline[0] or date.max, task.title))
     return MorningPlan(today, profile.name, tuple(meetings),

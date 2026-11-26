@@ -25,8 +25,12 @@ class TaskRecord:
         return normalize(self.status) not in DONE
 
     def overdue(self, today: date) -> bool:
-        past_due = self.due is not None and self.due < today
-        return self.active and (past_due or normalize(self.status) in {'просрочена', 'просрочено'})
+        return self.overdue_by_date(today) or (
+            self.active and normalize(self.status) in {'просрочена', 'просрочено'}
+        )
+
+    def overdue_by_date(self, today: date) -> bool:
+        return self.active and self.due is not None and self.due < today
 
 
 def read_tasks(path: str | Path) -> tuple[TaskRecord, ...]:
@@ -44,4 +48,4 @@ def owned_open(tasks: tuple[TaskRecord, ...], owner: str) -> tuple[TaskRecord, .
 
 
 def overdue_by_date(tasks: tuple[TaskRecord, ...], today: date) -> tuple[TaskRecord, ...]:
-    return tuple(task for task in tasks if task.active and task.due is not None and task.due < today)
+    return tuple(task for task in tasks if task.overdue_by_date(today))

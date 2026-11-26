@@ -178,7 +178,7 @@ class ClaudeProvider:
         self.model = model
         self.timeout = timeout
 
-    def respond(self, prompt: str) -> str:
+    def respond(self, prompt: str, *, system_prompt: str | None = None) -> str:
         # The CLI uses the bot account's login. Keep application secrets out of the child process.
         env = {key: value for key, value in os.environ.items()
                if key in {'HOME', 'PATH', 'LANG', 'USER', 'LOGNAME', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
@@ -187,6 +187,8 @@ class ClaudeProvider:
                    '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
                    '--setting-sources', '', '--disable-slash-commands', '--no-session-persistence',
                    '--output-format', 'json']
+        if system_prompt is not None:
+            command.extend(('--max-turns', '1', '--system-prompt', system_prompt))
         try:
             with tempfile.TemporaryDirectory(prefix='assistant-claude-') as workspace:
                 result = subprocess.run(command, cwd=workspace, input=prompt, capture_output=True,
