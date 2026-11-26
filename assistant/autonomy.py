@@ -60,6 +60,7 @@ class MailDecision:
     external: bool = False
     amount_kopecks: int | None = None
     respond_by: datetime | date | None = None
+    as_written: bool = False
 
     def __post_init__(self) -> None:
         if not self.text.strip():

@@ -66,7 +66,7 @@ class FakeAPI(BaseRequest):
                 result['reply_markup'] = params['reply_markup']
             if 'text' in params:
                 result['text'] = params['text']
-        elif api_method in ('answerCallbackQuery', 'sendChatAction'):
+        elif api_method in ('answerCallbackQuery', 'sendChatAction', 'pinChatMessage'):
             result = True
         else:
             raise AssertionError(f'Unexpected Bot API call {api_method}')
@@ -119,15 +119,19 @@ def test_seed_topics_and_real_callback_dispatch(configured, tmp_path, task_actio
     async def click(message, operation):
         payload = {'update_id': len(api.calls), 'callback_query': {
             'id': str(len(api.calls)), 'from': LEADER, 'chat_instance': 'group',
-            'message': message, 'data': buttons(message)[operation],
+            'message': message, 'data': (buttons(message)[operation] if ':' not in operation else next(
+                button['callback_data'] for row in message['reply_markup']['inline_keyboard'] for button in row
+                if button['callback_data'].startswith(f'l:{operation}:')
+            )),
         }}
         await app.process_update(Update.de_json(payload, app.bot))
 
-    async def answer(text, thread):
-        prompt = next(item for name, item in reversed(api.calls) if name == 'sendMessage')
-        assert prompt['reply_markup']['force_reply']
-        replied = api.messages[max(api.messages)]
-        response = api.message(9999, thread, text, LEADER, reply_to_message=replied)
+    async def answer(text, thread, card=None):
+        if card is None:
+            prompt = next(item for name, item in reversed(api.calls) if name == 'sendMessage')
+            assert prompt['reply_markup']['force_reply']
+            card = api.messages[max(api.messages)]
+        response = api.message(9999, thread, text, LEADER, reply_to_message=card)
         await app.process_update(Update.de_json({'update_id': len(api.calls), 'message': response}, app.bot))
 
     async def scenario():
@@ -139,10 +143,11 @@ def test_seed_topics_and_real_callback_dispatch(configured, tmp_path, task_actio
             sent = [params for method, params in before if method == 'sendMessage']
             assert all(item['chat_id'] == CHAT for item in sent)
             history = [item for item in sent if item['text'].startswith('🕘 7 декабря\n')]
-            assert Counter(item['message_thread_id'] for item in history) == {2: 1, 3: 6, 4: 1, 5: 6, 6: 4}
+            assert Counter(item['message_thread_id'] for item in history) == {2: 1, 3: 1, 4: 1, 5: 6, 6: 4}
             assert not any(item.get('reply_markup') for item in history)
-            assert sum('✅ Утверждено' in item['text'] for item in history) == 2
-            assert any('Ответил' in item['text'] and 'Екатерина Соколова' in item['text'] for item in history)
+            mail_history, = [item for item in history if item['message_thread_id'] == 3]
+            assert mail_history['text'].count('Ответ подготовлен') == 2
+            assert 'Ответил' in mail_history['text'] and 'Перенос встречи по e-com' in mail_history['text']
             assert any(all(address in item['text'] for address in ('p04@company.example', 'p03@company.example'))
                        for item in history if item['message_thread_id'] == 4)
             assert any('Эскалация' in item['text'] for item in history)
@@ -156,24 +161,48 @@ def test_seed_topics_and_real_callback_dispatch(configured, tmp_path, task_actio
 
             today = [item for item in api.messages.values() if not item['text'].startswith('🕘') and
                      item['message_id'] != PLAN]
-            assert Counter(item['message_thread_id'] for item in today) == {3: 6, 4: 1, 5: 1, 6: 1}
-            decisions = [item for item in today if 'approve' in buttons(item) and item['message_thread_id'] == 3]
-            assert len(decisions) == 5
-            assert all({'approve', 'reject', 'delegate', 'edit'} <= buttons(item).keys() for item in decisions)
+            assert Counter(item['message_thread_id'] for item in today) == {3: 1, 4: 1, 5: 1, 6: 1}
 
             def containing(text):
                 return next(item for item in today if text in item['text'])
 
-            await click(containing('Контрольный вопрос после правки'), 'approve')
-            await click(containing('Автопилот'), 'review')
-            await click(containing('💰 <b>Перераспределение бюджета Q1'), 'reject')
-            leave = containing('Отпуск сотрудника сервиса')
-            await click(leave, 'reply')
-            await click(leave, 'approve')
-            await click(containing('🤝 <b>Сроки запуска интеграции'), 'delegate')
-            await answer('Мария Лебедева', 3)
-            await click(containing('Подготовить тезисы к совету'), 'edit')
-            await answer('всегда ко мне | Сверить с коммерческим директором', 3)
+            summary, = (item for item in today if item['message_thread_id'] == 3)
+            await click(summary, 'show:auto')
+            await click(summary, 'review')
+            await click(summary, 'open')
+            card, = [item for item in api.messages.values()
+                     if item['message_thread_id'] == 3 and 'skip' in buttons(item)]
+            seen = set()
+            while not card['text'].startswith('Очередь разобрана.'):
+                assert {'approve', 'reject', 'delegate', 'edit'} <= buttons(card).keys()
+                text = card['text']
+                if 'Контрольный вопрос после правки' in text:
+                    seen.add('check')
+                    await click(card, 'approve')
+                elif '<b>Перераспределение бюджета Q1' in text:
+                    seen.add('budget')
+                    await click(card, 'reject')
+                elif 'Отпуск сотрудника сервиса' in text:
+                    seen.add('leave')
+                    await click(card, 'approve')
+                elif '<b>Сроки запуска интеграции' in text:
+                    seen.add('client')
+                    await click(card, 'delegate')
+                    await click(card, 'other')
+                    await answer('Мария Лебедева', 3, card)
+                    await click(card, 'approve')
+                elif 'Подготовить тезисы к совету' in text:
+                    seen.add('slides')
+                    await click(card, 'edit')
+                    await answer('Здравствуйте! Сверю с коммерческим директором.', 3, card)
+                    assert 'версия 2' in card['text']
+                    await click(card, 'approve')
+                else:
+                    pytest.fail(f'Неожиданная карточка {text}')
+                assert len([item for item in api.messages.values() if item['message_thread_id'] == 3]) == 3
+            assert seen == {'check', 'budget', 'leave', 'client', 'slides'}
+            while 'no' in buttons(card):
+                await click(card, 'no')
             await click(containing('Протокол на утверждение'), 'edit')
             await answer('Сверить обоснование переноса бюджета Q1 => Сверить расчёт переноса бюджета Q1', 4)
             edited = api.messages[max(api.messages)]
@@ -199,12 +228,12 @@ def test_seed_topics_and_real_callback_dispatch(configured, tmp_path, task_actio
                 assert resolutions['m025'] == 'autonomous'
                 assert resolutions['m018'] == 'reject'
                 assert resolutions['m023'] == 'delegate'
-                assert resolutions['m027'] == 'approve'
-                assert db.execute("SELECT count(*) FROM artifacts WHERE key LIKE 'mail-offer:%'").fetchone()[0] == 1
+                assert resolutions['m027'] == 'reply'
+                assert db.execute("SELECT count(*) FROM artifacts WHERE kind='mail_reply'").fetchone()[0] == 2
                 assert db.execute("SELECT count(*) FROM artifacts WHERE key LIKE 'overdue:%:remind:%'").fetchone()[0] == 1
                 assert db.execute("SELECT status FROM drafts WHERE source LIKE '%:committee'").fetchone()[0] == 'approved'
             assert any(rule.review_required and rule.key.subject == 'доступы' for rule in service.autonomy_rules())
-            assert [method for method, _ in api.calls].count('answerCallbackQuery') == 12
+            assert [method for method, _ in api.calls].count('answerCallbackQuery') == 17
 
     run_async(scenario())
 

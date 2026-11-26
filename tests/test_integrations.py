@@ -20,7 +20,9 @@ from telegram.constants import ParseMode
 from assistant import service as runtime
 from assistant.bot import TelegramUI, _scope, build_application, send_plan, tick_chat
 from assistant.demo import run_day
-from assistant.models import Action, Email
+from assistant.autonomy import DecisionKey, MailDecision
+from assistant.mail_cards import MailCard, MailResponse
+from assistant.models import Action, Email, Organization
 from assistant.morning import MorningPlan
 from assistant.profile_store import Profiles
 from assistant.providers import CompatibleProvider, make_provider
@@ -219,40 +221,38 @@ def test_scheduler_uses_chat_timezone_and_sends_only_once(settings):
     assert len(app.handlers[0]) == 3
 
 
-def test_short_plan_sends_decision_card_with_safe_html_and_reply_button(tmp_path):
+def test_short_plan_sends_complete_mail_card_with_safe_html(tmp_path):
     email = Email('m009', MORNING, 'Мария <HR>', 'p06@company.example', 'коллега', 'p01@company.example',
                   'Отпуск <b>сотрудника</b>', 'Запрос </blockquote> & 2026-12-26. ' + 'Подробности ' * 50, 'кадры')
     reason = f'{PEOPLE} Для писем от {email.from_email} с темой «{email.subject}» — спросить руководителя. Уточнить <замену>'
     decision = Decision(Action.ASK, reason, 'mandatory', draft='Спасибо & <ответ>.')
     plan = MorningPlan(MORNING.date(), 'Иван', (), (), (), ((email, decision),), ())
-    service = SimpleNamespace(plan=lambda _: (plan, {'m009': 9}), profile=SimpleNamespace(id='p01'),
-                              directory=tmp_path, mail_proposal=lambda _: None)
+    proposal = MailDecision(DecisionKey('reply', 'отпуск'), decision.draft)
+    card = MailCard(9, email, decision, 1, proposal, MailResponse(decision.draft))
+    service = SimpleNamespace(plan=lambda _: (plan, {'m009': 9}), profile=SimpleNamespace(id='p01', timezone=MOSCOW),
+                              directory=tmp_path, mail_card=lambda _: card, organization=lambda: Organization(()))
     bot = AsyncMock()
     run_async(send_plan(bot, 123, service))
-    agenda, card = bot.send_message.await_args_list
+    agenda, publication = bot.send_message.await_args_list
     assert agenda.kwargs.get('reply_markup') is None
     assert '<b>✋ Нужно ваше решение</b>' in agenda.args[1]
-    for call in (agenda, card):
-        html = call.args[1]
-        assert call.kwargs['parse_mode'] == ParseMode.HTML
-        assert not re.search(r'\bm0\d\d\b|\b\d{4}-\d\d-\d\d\b', html)
-        assert 'p06@company.example' not in html
-    parsed = fromstring(f'<message>{card.args[1]}</message>')
-    assert [tag.tag for tag in parsed] == ['b', 'blockquote', 'b', 'b']
-    assert parsed[0].text == 'Отпуск <b>сотрудника</b>'
-    assert 'Мария <HR>' in parsed[0].tail
-    assert parsed[1].text.startswith('Запрос </blockquote> & 26 дек 2026.')
-    assert parsed[1].text.endswith('…') and len(parsed[1].text) <= 400
-    assert parsed[2].tail.strip() == 'Уточнить <замену>'
-    assert parsed[3].tail.strip() == 'Спасибо & <ответ>.'
-    rows = card.kwargs['reply_markup'].inline_keyboard
+    assert all(call.kwargs['parse_mode'] == ParseMode.HTML for call in (agenda, publication))
+    html = publication.args[1]
+    assert html.count('<blockquote expandable>') == 2
+    parsed = fromstring('<message>' + html.replace('<blockquote expandable>', '<blockquote expandable="">')
+                        + '</message>')
+    assert parsed.text.startswith('📬 От: Мария <HR> · 08.12, 08:30')
+    assert [tag.tag for tag in parsed] == ['b', 'b', 'blockquote', 'b', 'b', 'blockquote']
+    assert parsed[0].text == email.subject
+    assert parsed[2].text == email.body
+    assert parsed[3].tail.strip() == 'Ответить · Уточнить <замену>'
+    assert parsed[5].text == decision.draft
+    rows = publication.kwargs['reply_markup'].inline_keyboard
     assert [[button.text for button in row] for row in rows] == [
-        ['📨 Отправить этот ответ'], ['✅ Утвердить', '❌ Отклонить'], ['👉 Поручить', '✏️ Поправить'],
+        ['✅ Отправить', '✏️ Поправить'], ['👉 Поручить другому'], ['❌ Не отвечать'],
     ]
-    assert rows[0][0].callback_data.startswith('s:reply:')
-    assert rows[0][0].callback_data.endswith(f':{_scope(service)}')
-    assert [button.callback_data for row in rows[1:] for button in row] == [
-        f'm:{action}:9:{_scope(service)}' for action in ('approve', 'reject', 'delegate', 'edit')
+    assert [button.callback_data for row in rows for button in row] == [
+        f'm:{action}:9:1:{_scope(service)}' for action in ('approve', 'edit', 'delegate', 'reject')
     ]
 
 

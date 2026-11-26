@@ -6,6 +6,8 @@ from .models import Email
 
 
 def mail_key(email: Email) -> tuple[str, str, str]:
+    if email.imap:
+        return '', '', email.id
     sender = email.from_email.strip().casefold() or ' '.join(email.from_name.casefold().split()) or email.id
     subject = ' '.join(normalize('NFC', email.subject).split())
     body = ' '.join(normalize('NFC', email.body).split())

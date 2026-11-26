@@ -16,10 +16,13 @@ from typing import TYPE_CHECKING
 
 from .authority import format_rub, record_expense
 from .autonomy import Autonomy, DecisionKey, Feedback, MailDecision, Trust, allowed, mail_decision_id
+from .caldav_calendar import CalDAVCalendar, CalendarError
 from .corrections import Corrections
 from .delivery import ADDRESS, SCHEMA as ARTIFACTS, MailTransport, materialize, queue_event, queue_mail
 from .embeddings import HashEmbeddings
 from .followup import Followup, FollowupNotice, response_deadline
+from .imap_mail import Cursor, ImapMailbox
+from .mail_cards import MailCard, MailResponse
 from .mail_groups import copies_label, mail_key
 from .memory import Memory, Source, protocol_sources
 from .metrics import closure_stats
@@ -48,6 +51,12 @@ CREATE TABLE IF NOT EXISTS mail_items (
     decision TEXT NOT NULL,
     first_action TEXT NOT NULL,
     resolution TEXT
+);
+CREATE TABLE IF NOT EXISTS mail_reply_artifacts (
+    source_id TEXT NOT NULL, artifact TEXT NOT NULL, PRIMARY KEY (source_id, artifact)
+);
+CREATE TABLE IF NOT EXISTS imap_cursors (
+    mailbox TEXT PRIMARY KEY, validity INTEGER NOT NULL, uid INTEGER NOT NULL, since TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS drafts (
     id INTEGER PRIMARY KEY,
@@ -84,8 +93,20 @@ CREATE TABLE IF NOT EXISTS chat_actions (
 CREATE TABLE IF NOT EXISTS managed_mail_proposals (
     item INTEGER PRIMARY KEY, payload TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS mail_card_responses (
+    item INTEGER PRIMARY KEY, payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mail_card_templates (
+    key TEXT PRIMARY KEY, body TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS telegram_deliveries (
     key TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS mail_queue_order (
+    item INTEGER PRIMARY KEY, skipped INTEGER NOT NULL DEFAULT 0, deferred_until TEXT
+);
+CREATE TABLE IF NOT EXISTS mail_flow_sessions (
+    target TEXT PRIMARY KEY, payload TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS meeting_requests (
     key TEXT PRIMARY KEY, text TEXT NOT NULL, answer TEXT NOT NULL,
@@ -270,6 +291,9 @@ class Service:
                         all(allowed(triage, copy, decision) for copy in copies) for decision in decisions
                     ]
                     if automatic:
+                        if any(db.execute('SELECT 1 FROM mail_card_responses WHERE item=?', (row['id'],)).fetchone()
+                               for row in group):
+                            return None
                         if any(not eligible or not autonomy.can_execute(decision)
                                for decision, eligible in zip(decisions, eligibility, strict=True)):
                             return None
@@ -291,22 +315,25 @@ class Service:
                             name = person.name.split()[0]
                             deadline = response_deadline(now, self.profile.timezone, decision.respond_by)
                             due = deadline.astimezone(self.profile.timezone).strftime('%d.%m.%Y, %H:%M')
-                            message = style.draft_assignment(decision.text, name=name)
+                            message = (decision.text if decision.as_written
+                                       else style.draft_assignment(decision.text, name=name))
                             kind = 'autonomous_assignment' if automatic else 'approved_assignment'
                             queue_mail(db, key, kind, (f'{person.id}@company.example',),
                                        f'Поручение: {email.subject}', f'{message}\nЖду ответ до {due}.', now)
                             tracker.start(key, decision.text, person.id, name, due=deadline)
                             lines.append(f'Поручил · {person.name}\n{decision.text.strip().rstrip(".")}.')
                         else:
-                            if not ADDRESS.fullmatch(email.from_email):
+                            if not ADDRESS.fullmatch(email.reply_address):
                                 raise ValueError('Для ответа нужен адрес отправителя.')
-                            message = style.draft_reply(decision.text, name=email.from_name.split(' ', 1)[0])
+                            message = (decision.text if decision.as_written else
+                                       style.draft_reply(decision.text, name=email.from_name.split(' ', 1)[0]))
                             kind = 'autonomous_reply' if automatic else 'approved_reply'
                             if decision.amount_kopecks is not None and eligibility[index - 1]:
                                 record_expense(db, self.profile.id, email, decision.amount_kopecks,
                                                self.profile.expense_limit_rub)
-                            queue_mail(db, key, kind, (email.from_email,), email.subject, message, now)
-                            lines.append(f'Ответил по шаблону «{decision.key.subject}» · {email.from_name}\n{message}')
+                            draft = self._queue_reply(db, key, kind, email, email.subject, message, now)
+                            verb = 'Сохранил черновик' if draft else 'Ответил'
+                            lines.append(f'{verb} по шаблону «{decision.key.subject}» · {email.from_name}\n{message}')
                     if any(decision.key.kind == 'delegate' for decision in decisions):
                         lines.append('Слежу за ответами.')
                     report = '\n'.join(lines)
@@ -402,7 +429,52 @@ class Service:
         source = self.dataset / 'org_structure.csv'
         return Organization.load(source) if source.is_file() else Organization(())
 
+    def _mailbox(self) -> ImapMailbox | None:
+        if (not self.settings.demo and self.settings.mail_source == 'imap'
+                and self.profile.id == self.settings.dataset_profile):
+            return ImapMailbox.from_config(self.settings.env())
+        return None
+
+    def mail_transport(self) -> MailTransport | None:
+        if self.settings.mail_source == 'imap' and not self.settings.demo and self.profile.id != self.settings.dataset_profile:
+            return None
+        return MailTransport.from_config(self.settings.env(), mailbox=self._mailbox())
+
+    def _calendar(self) -> CalDAVCalendar | None:
+        if (not self.settings.demo and self.settings.calendar_source == 'caldav'
+                and self.profile.id == self.settings.dataset_profile):
+            return CalDAVCalendar.from_config(self.settings.env())
+        return None
+
+    def flush_calendar(self) -> None:
+        if calendar := self._calendar():
+            with self.database() as db:
+                calendar.flush(db)
+
+    def _reply_is_draft(self, email: Email, cc: tuple[str, ...] = ()) -> bool:
+        if not email.imap:
+            return False
+        transport = self.mail_transport()
+        return not transport or not transport.addresses(', '.join((email.reply_address, *cc)))
+
+    def _queue_reply(self, db: sqlite3.Connection, key: str, kind: str, email: Email,
+                     subject: str, text: str, now: datetime, *, cc: tuple[str, ...] = ()) -> bool:
+        options = {'cc': cc} if cc else {}
+        draft = False
+        if email.imap:
+            draft = self._reply_is_draft(email, cc)
+            subject = email.subject.strip() or 'Без темы'
+            if not subject.casefold().startswith('re:'):
+                subject = f'Re: {subject}'
+            options.update(in_reply_to=email.message_id, references=email.references, draft=draft)
+        queue_mail(db, key, kind, (email.reply_address,), subject, text, now, **options)
+        db.execute('INSERT OR IGNORE INTO mail_reply_artifacts VALUES (?, ?)', (email.id, key))
+        return draft
+
     def inbox(self) -> list[Email]:
+        if self._mailbox():
+            with self.database() as db:
+                return [email for row in db.execute('SELECT * FROM mail_items ORDER BY id') if (email := _email(row)).imap]
         source = self.dataset / 'inbox.csv'
         return read_inbox(source) if source.is_file() else []
 
@@ -444,8 +516,8 @@ class Service:
                        f'{decision.reason}\n\nОт {email.from_email}\n{email.body}', self.clock())
         if decision.expense_kopecks is not None:
             record_expense(db, self.profile.id, email, decision.expense_kopecks, self.profile.expense_limit_rub)
-            if ADDRESS.fullmatch(email.from_email):
-                queue_mail(db, key, 'expense_approved', (email.from_email,), f'Согласовано: {email.subject}',
+            if ADDRESS.fullmatch(email.reply_address):
+                self._queue_reply(db, key, 'expense_approved', email, f'Согласовано: {email.subject}',
                            f'Согласован расход {format_rub(decision.expense_kopecks)}.', self.clock())
 
     @staticmethod
@@ -455,7 +527,7 @@ class Service:
             title = ' '.join(email.subject.split()) or 'Входящее письмо'
             return MailDecision(DecisionKey('delegate', category, decision.assignee.id),
                                 f'{title}\n\nОт {email.from_name}\n{email.body}')
-        if decision.action == Action.AUTO and ADDRESS.fullmatch(email.from_email):
+        if decision.action == Action.AUTO and ADDRESS.fullmatch(email.reply_address):
             if decision.expense_kopecks is not None:
                 return MailDecision(DecisionKey('reply', 'expense-in-limit'),
                                     f'Согласован расход {format_rub(decision.expense_kopecks)}.',
@@ -471,6 +543,8 @@ class Service:
             return None
         payload = json.loads(row[0])
         payload['key'] = DecisionKey(**payload['key'])
+        if due := payload.get('respond_by'):
+            payload['respond_by'] = datetime.fromisoformat(due) if ' ' in due or 'T' in due else date.fromisoformat(due)
         return MailDecision(**payload)
 
     def _record_proposal_feedback(self, db: sqlite3.Connection, email: Email, proposal: MailDecision,
@@ -487,53 +561,75 @@ class Service:
     def mail_needs_review(self, proposal: MailDecision) -> bool:
         with self.database() as db:
             trust = self._autonomy(db).status(proposal.key)
-        return trust.review_required and trust.confirmations >= trust.threshold
+        return trust.enabled and trust.review_required
 
     def mail_proposal_preview(self, mail: Email, proposal: MailDecision) -> str:
         style = self.style_profile()
         if proposal.key.kind == 'reply':
+            if proposal.as_written:
+                return proposal.text
             return style.draft_reply(proposal.text, name=mail.from_name.split(' ', 1)[0])
         person = self.organization().resolve(proposal.key.assignee)
         return style.draft_assignment(proposal.text, name=person.name.split()[0] if person else proposal.key.assignee)
 
+    @staticmethod
+    def _mail_template_key(email: Email, proposal: MailDecision) -> str:
+        return _json((proposal.key.storage_key, normalize(email.from_email),
+                      normalize(email.subject), category_key(email.category)))
+
+    def _remembered_mail_proposal(self, db: sqlite3.Connection, email: Email, proposal: MailDecision) -> MailDecision:
+        if proposal.amount_kopecks is None:
+            match = db.execute('SELECT body FROM mail_card_templates WHERE key=?',
+                               (self._mail_template_key(email, proposal),)).fetchone()
+            if match:
+                return replace(proposal, text=match[0], as_written=True)
+        return proposal
+
     def _process_managed_mail(self) -> None:
         with self.database() as db:
-            candidates = [
-                (_email(row), self._mail_proposal(db, row['id']))
-                for row in db.execute('SELECT m.* FROM mail_items m JOIN managed_mail_proposals p ON p.item=m.id '
-                                      "LEFT JOIN telegram_deliveries t ON t.key='mail:' || m.id "
-                                      'WHERE m.resolution IS NULL AND t.key IS NULL ORDER BY m.id')
-            ]
+            candidates = []
+            for row in db.execute('SELECT m.* FROM mail_items m JOIN managed_mail_proposals p ON p.item=m.id '
+                                  "LEFT JOIN telegram_deliveries t ON t.key='mail:' || m.id "
+                                  'LEFT JOIN mail_card_responses c ON c.item=m.id '
+                                  'WHERE m.resolution IS NULL AND t.key IS NULL AND c.item IS NULL ORDER BY m.id'):
+                email = _email(row)
+                proposal = self._mail_proposal(db, row['id'])
+                candidates.append((email, self._remembered_mail_proposal(db, email, proposal)))
         for email, proposal in candidates:
             self.execute_autonomous_mail(email, (proposal,))
 
     def telegram_mail_actions(self) -> tuple[tuple[int, Email, Decision, int, MailDecision | None], ...]:
         with self.database() as db:
-            actions = []
-            checks = {}
-            autonomy = self._autonomy(db)
-            triage = self._triage(db)
-            for group in self._mail_groups(db).values():
-                if any(row['resolution'] for row in group):
+            return self._telegram_mail_actions(db)
+
+    def _telegram_mail_actions(self, db: sqlite3.Connection, *, include_sent: bool = False, groups=None):
+        actions = []
+        checks = {}
+        autonomy = self._autonomy(db)
+        triage = self._triage(db)
+        for group in (groups if groups is not None else self._mail_groups(db)).values():
+            if any(row['resolution'] for row in group):
+                continue
+            row = group[0]
+            decision = _decision(row)
+            if decision.action != Action.ASK:
+                continue
+            email = _email(row)
+            proposal = self._mail_proposal(db, row['id'])
+            sent = not include_sent and self._telegram_sent(db, f'mail:{row["id"]}')
+            card = (row['id'], email, decision, len(group), proposal)
+            if proposal:
+                proposal = self._remembered_mail_proposal(db, email, proposal)
+                trust = autonomy.status(proposal.key)
+                if (trust.enabled and trust.review_required
+                        and all(allowed(triage, _email(copy), proposal) for copy in group)):
+                    if sent or proposal.key not in checks:
+                        checks[proposal.key] = None if sent else card
                     continue
-                row = group[0]
-                decision = _decision(row)
-                if decision.action != Action.ASK:
-                    continue
-                proposal = self._mail_proposal(db, row['id'])
-                sent = self._telegram_sent(db, f'mail:{row["id"]}')
-                card = (row['id'], _email(row), decision, len(group), proposal)
-                if proposal:
-                    trust = autonomy.status(proposal.key)
-                    if (trust.review_required and trust.confirmations >= trust.threshold
-                            and all(allowed(triage, _email(copy), proposal) for copy in group)):
-                        if sent or proposal.key not in checks:
-                            checks[proposal.key] = None if sent else card
-                        continue
-                if not sent:
-                    actions.append(card)
-            actions.extend(card for card in checks.values() if card is not None)
-            return tuple(sorted(actions, key=lambda card: card[0]))
+            if not sent:
+                actions.append(card)
+        actions.extend(card for card in checks.values() if card is not None)
+        return tuple(sorted(actions, key=lambda card: card[0]))
 
     @staticmethod
     def _telegram_sent(db: sqlite3.Connection, key: str) -> bool:
@@ -667,6 +763,12 @@ class Service:
         cutoff = through or self.clock()
         inserted = 0
         with self.database() as db:
+            mailbox = self._mailbox() if emails is None else None
+            if mailbox:
+                prior = db.execute('SELECT validity, uid, since FROM imap_cursors WHERE mailbox=?',
+                                   (mailbox.key,)).fetchone()
+                cursor = Cursor(prior[0], prior[1], datetime.fromisoformat(prior[2])) if prior else None
+                emails, checkpoint = mailbox.poll(cursor, self.clock(), cutoff)
             known = {row[0] for row in db.execute('SELECT source_id FROM mail_items')}
             triage = self._triage(db, with_provider=True)
             pending = {}
@@ -757,6 +859,14 @@ class Service:
                                        (item, _json(asdict(override))))
                         if reserve_telegram:
                             db.execute('INSERT OR IGNORE INTO telegram_deliveries VALUES (?)', (f'mail:{item}',))
+                if mailbox:
+                    if prior:
+                        db.execute('UPDATE imap_cursors SET validity=?, uid=? '
+                                   'WHERE mailbox=? AND validity=? AND uid=?',
+                                   (checkpoint.validity, checkpoint.uid, mailbox.key, prior[0], prior[1]))
+                    else:
+                        db.execute('INSERT OR IGNORE INTO imap_cursors VALUES (?, ?, ?, ?)',
+                                   (mailbox.key, checkpoint.validity, checkpoint.uid, checkpoint.since.isoformat()))
                 if inserted:
                     self._event(db, 'mail_processed', f'Письма разобраны · {inserted}')
             materialize(db, self.directory)
@@ -767,7 +877,8 @@ class Service:
     def plan(self, today: date | None = None) -> tuple[MorningPlan, dict[str, int]]:
         today = today or self.today()
         cutoff = datetime.combine(today, self.profile.morning_at, self.profile.timezone)
-        self.ingest(cutoff if self.settings.demo else min(cutoff, self.clock()))
+        if self._mailbox() is None:
+            self.ingest(cutoff if self.settings.demo else min(cutoff, self.clock()))
         with self.registry() as registry:
             tasks = registry.assignments(today)
         with self.database() as db:
@@ -787,10 +898,16 @@ class Service:
     def _build_plan(self, today, db, triaged, assignments) -> MorningPlan:
         calendar = self.dataset / 'calendar.ics'
         snapshot = self.dataset / 'tasks.csv'
-        extra = tuple(event for (content,) in db.execute("SELECT content FROM artifacts WHERE kind='followup'")
-                      for event in parse_calendar(content.decode('utf-8-sig'), self.profile.timezone))
+        remote = self._calendar()
+        extra = tuple(event for (content,) in db.execute(
+            "SELECT content FROM artifacts WHERE kind='followup' "
+            'AND (? OR key NOT IN (SELECT artifact FROM caldav_deliveries))', (remote is None,),
+        ) for event in parse_calendar(content.decode('utf-8-sig'), self.profile.timezone))
+        if remote:
+            start = datetime.combine(today, time.min, self.profile.timezone)
+            extra += remote.events(start, start + timedelta(days=1), self.profile.timezone)
         archive = self._protocol_archive()
-        return build_plan(today, self.profile, calendar if calendar.is_file() else None,
+        return build_plan(today, self.profile, calendar if remote is None and calendar.is_file() else None,
                           snapshot if snapshot.is_file() else None, triaged,
                           assignments=assignments, extra_events=extra, organization=self.organization(),
                           protocols=tuple(read_protocols(archive)) if archive.is_dir() else ())
@@ -835,12 +952,12 @@ class Service:
                     'processed': row is not None,
                     'decision': decision.action, 'reason': decision.reason,
                     **({'draft': draft} if draft else {}),
-                    **({'reply_key': reply_key(email, draft)} if pending and ADDRESS.fullmatch(email.from_email)
+                    **({'reply_key': reply_key(email, draft)} if pending and ADDRESS.fullmatch(email.reply_address)
                        else {}),
                     **({'resolution': finished['resolution']} if finished is not None else {}),
                     **({'assignee': decision.assignee.name} if decision.assignee else {}),
                     'can_delegate': pending and row is not None,
-                    'can_reply': (row is not None and bool(ADDRESS.fullmatch(email.from_email))
+                    'can_reply': (row is not None and bool(ADDRESS.fullmatch(email.reply_address))
                                   and not (finished is not None and finished['resolution'] == 'reply')
                                   and not self._has_proposed_reply(db, email)),
                 })
@@ -907,15 +1024,20 @@ class Service:
             with db:
                 db.execute('BEGIN IMMEDIATE')
                 triage = self._triage(db)
-                for email, _, decision, _, finished in self._mail_for_chat(db, self.today(), triage):
-                    if finished is not None or decision.action != Action.ASK or not ADDRESS.fullmatch(email.from_email):
+                for email, row, decision, _, finished in self._mail_for_chat(db, self.today(), triage):
+                    if finished is not None or decision.action != Action.ASK or not ADDRESS.fullmatch(email.reply_address):
                         continue
                     draft = reply_draft(email, decision)
                     if reply_key(email, draft) != key:
                         continue
+                    if row is not None:
+                        item = self._same_mail(db, email)[0]['id']
+                        saved = db.execute('SELECT payload FROM mail_card_responses WHERE item=?', (item,)).fetchone()
+                        if saved and json.loads(saved[0])['revision'] > 1:
+                            raise ValueError('Открой обновлённую карточку письма и отправь ответ из неё.')
                     queue_key = f'mail-offer:{reply_key(email, "")}'
                     if not db.execute('SELECT 1 FROM artifacts WHERE key=?', (queue_key,)).fetchone():
-                        queue_mail(db, queue_key, 'mail_reply', (email.from_email,), f'Re: {email.subject}',
+                        self._queue_reply(db, queue_key, 'mail_reply', email, f'Re: {email.subject}',
                                    draft, self.clock())
                         self._event(db, 'mail_reply', f'Промежуточный ответ подтверждён · {email.subject}')
                     break
@@ -966,12 +1088,13 @@ class Service:
             self._mail_row(db, row['id'])
             assignee = self._assignee(db, action.route)
             return (ChatAction('delegate', email.id, assignee.id), f'Делегировать · {assignee.name}\n{subject}')
-        if action.kind != 'reply' or not action.body or len(action.body) > 6000 or not ADDRESS.fullmatch(email.from_email):
+        if action.kind != 'reply' or not action.body or len(action.body) > 6000 or not ADDRESS.fullmatch(email.reply_address):
             raise ValueError('Не удалось подготовить ответ к этому письму.')
         if any(entry['resolution'] == 'reply' for entry in group) or self._has_proposed_reply(db, email):
             raise ValueError('Ответ на эту группу уже поставлен в очередь.')
+        label = 'Сохранить черновик' if self._reply_is_draft(email) else 'Ответить'
         return (ChatAction('reply', email.id, body=action.body),
-                f'Ответить · {email.from_email}\nТема · Re: {subject}\n\n{action.body}')
+                f'{label} · {email.reply_address}\nТема · Re: {subject}\n\n{action.body}')
 
     def save_chat_turn(self, question: str, answer: str, action: ChatAction | None) -> tuple[int, str] | None:
         with self.database() as db, db:
@@ -1028,7 +1151,7 @@ class Service:
         original = self._mail_proposal(db, row['id'])
         if original is not None and row['resolution'] is None:
             self._record_proposal_feedback(db, email, original, Feedback.EDITED)
-        queue_mail(db, f'chat-reply:{item}', 'mail_reply', (email.from_email,), f'Re: {email.subject}',
+        self._queue_reply(db, f'chat-reply:{item}', 'mail_reply', email, f'Re: {email.subject}',
                    action.body, self.clock())
         db.executemany("UPDATE mail_items SET resolution='reply' WHERE id=?",
                        ((entry['id'],) for entry in self._same_mail(db, email)))
@@ -1044,6 +1167,205 @@ class Service:
 
     def _same_mail(self, db: sqlite3.Connection, email: Email) -> list[sqlite3.Row]:
         return self._mail_groups(db).get(mail_key(email), [])
+
+    @staticmethod
+    def _save_card_response(db: sqlite3.Connection, item: int, response: MailResponse) -> None:
+        db.execute('INSERT INTO mail_card_responses VALUES (?, ?) '
+                   'ON CONFLICT(item) DO UPDATE SET payload=excluded.payload', (item, _json(asdict(response))))
+
+    def _assignment_response(self, person: Person, text: str, *,
+                             due: datetime | date | None = None, as_written: bool = False) -> MailResponse:
+        deadline = response_deadline(self.clock(), self.profile.timezone, due)
+        brief = text if as_written else self.style_profile().draft_assignment(text, name=person.name.split()[0])
+        local = deadline.astimezone(self.profile.timezone)
+        return MailResponse(f'{brief}\nЖду ответ до {local:%d.%m.%Y, %H:%M}.', assignee=person.id,
+                            due=deadline.isoformat())
+
+    def _card(self, db: sqlite3.Connection, item: int, *, group=None, persist: bool = True) -> MailCard:
+        row = db.execute('SELECT * FROM mail_items WHERE id=?', (item,)).fetchone()
+        if row is None:
+            raise ValueError('Письмо недоступно.')
+        group = group if group is not None else self._same_mail(db, _email(row))
+        row = group[0]
+        email, decision, item = _email(row), _decision(row), row['id']
+        saved = db.execute('SELECT payload FROM mail_card_responses WHERE item=?', (item,)).fetchone()
+        if saved:
+            payload = json.loads(saved[0])
+            payload['cc'] = tuple(payload['cc'])
+            response = MailResponse(**payload)
+        else:
+            response = None
+        if response is None or not response.finished:
+            self._mail_row(db, item)
+        category = category_key(email.category) or 'входящие'
+        managed = self._mail_proposal(db, item)
+        proposal = managed or MailDecision(
+            DecisionKey('reply', f'internal:{category}'), reply_draft(email, decision),
+        )
+        proposal = self._remembered_mail_proposal(db, email, proposal)
+        if response is None:
+            if proposal.key.kind == 'delegate':
+                person = self._assignee(db, proposal.key.assignee)
+                response = self._assignment_response(person, proposal.text, due=proposal.respond_by,
+                                                     as_written=proposal.as_written)
+            else:
+                text = (self.mail_proposal_preview(email, proposal)
+                        if managed or proposal.as_written else proposal.text)
+                response = MailResponse(text)
+            if persist:
+                self._save_card_response(db, item, response)
+        trust = self._autonomy(db).status(proposal.key)
+        triage = self._triage(db)
+        review = (trust.enabled and trust.review_required
+                  and all(allowed(triage, _email(copy), proposal) for copy in group))
+        return MailCard(item, email, decision, len(group), proposal, response, review)
+
+    def mail_card(self, item: int) -> MailCard:
+        with self.database() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            return self._card(db, item)
+
+    @staticmethod
+    def _current_card(card: MailCard, revision: int) -> None:
+        if card.response.revision != revision:
+            raise ValueError('Карточка обновилась. Проверь новый текст.')
+        if card.response.finished:
+            raise ValueError('Решение уже принято.')
+
+    def revise_mail_card(self, item: int, revision: int, text: str, note: str,
+                         add_cc: tuple[str, ...] = (), remove_cc: tuple[str, ...] = ()) -> MailCard:
+        if not text.strip():
+            raise ValueError('Нужен текст ответа или поручения.')
+        with self.database() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            card = self._card(db, item)
+            self._current_card(card, revision)
+            organization = self.organization()
+            if card.response.assignee and (add_cc or remove_cc):
+                raise ValueError('Копию можно добавить к ответу на письмо. Сейчас в карточке поручение.')
+            cc = dict.fromkeys(card.response.cc)
+            for selectors, add in ((add_cc, True), (remove_cc, False)):
+                for selector in selectors:
+                    address = self._address(selector.strip(), organization)
+                    if address is None:
+                        raise ValueError(f'Уточни, кого поставить в копию: {selector}. Укажи полное имя или адрес.')
+                    address = address.casefold()
+                    if add and address != card.mail.reply_address.casefold():
+                        cc[address] = None
+                    elif not add:
+                        cc.pop(address, None)
+            if len(cc) > 4 or any(len(address) > 120 for address in cc):
+                raise ValueError('В копию можно поставить до четырёх адресатов с адресами до 120 символов.')
+            due = card.response.due
+            if due and (deadline := re.search(r'^Жду ответ до (\d{2}\.\d{2}\.\d{4}, \d{2}:\d{2})\.',
+                                               text, re.M)):
+                try:
+                    local = datetime.strptime(deadline[1], '%d.%m.%Y, %H:%M')
+                except ValueError as exc:
+                    raise ValueError('Проверь дату и время в строке «Жду ответ до».') from exc
+                due = local.replace(tzinfo=self.profile.timezone).isoformat()
+            response = replace(card.response, text=text, note=note, cc=tuple(cc), revision=revision + 1,
+                               edited=True, due=due)
+            self._record_proposal_feedback(db, card.mail, card.proposal, Feedback.EDITED)
+            self._save_card_response(db, card.item, response)
+            return replace(card, response=response)
+
+    def delegate_mail_card(self, item: int, revision: int, selector: str) -> MailCard:
+        with self.database() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            card = self._card(db, item)
+            self._current_card(card, revision)
+            person = self._assignee(db, selector)
+            if person.id == self.profile.id:
+                raise ValueError('Выбери другого сотрудника из оргструктуры.')
+            if card.response.assignee == person.id:
+                return card
+            email = card.mail
+            task = f'Разобраться с письмом «{email.subject}» от {email.from_name} и сообщить результат.\n\n{email.body}'
+            response = self._assignment_response(person, task)
+            response = replace(response, revision=revision + 1, note=f'поручить {person.name}')
+            self._record_proposal_feedback(db, email, card.proposal, Feedback.EDITED)
+            self._save_card_response(db, card.item, response)
+            return replace(card, response=response)
+
+    def finish_mail_card(self, item: int, revision: int, *, skip: bool = False) -> MailCard:
+        with self.database() as db:
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                card = self._finish_mail_card(db, item, revision, skip=skip)
+            materialize(db, self.directory)
+        return card
+
+    def _finish_mail_card(self, db: sqlite3.Connection, item: int, revision: int, *, skip: bool = False) -> MailCard:
+        card = self._card(db, item)
+        response, email = card.response, card.mail
+        if not response.finished:
+            self._current_card(card, revision)
+            group = self._same_mail(db, email)
+            managed = self._mail_proposal(db, card.item)
+            now = self.clock()
+            draft = False
+            if skip:
+                if managed:
+                    self._record_proposal_feedback(db, email, card.proposal, Feedback.CANCELLED)
+                resolution = 'reject'
+            else:
+                if response.revision == 1:
+                    self._record_proposal_feedback(db, email, card.proposal, Feedback.CONFIRMED)
+                    if managed and card.proposal.amount_kopecks is not None and all(
+                        allowed(self._triage(db), _email(copy), card.proposal) for copy in group
+                    ):
+                        record_expense(db, self.profile.id, email, card.proposal.amount_kopecks,
+                                       self.profile.expense_limit_rub)
+                queue_key = f'approved-proposal:{mail_decision_id(email)}:1'
+                if response.assignee:
+                    person = self._assignee(db, response.assignee)
+                    queue_mail(db, queue_key, 'approved_assignment', (f'{person.id}@company.example',),
+                               f'Поручение: {email.subject}', response.text, now)
+                    self._followup(db).start(queue_key, email.subject.strip() or 'Входящее письмо',
+                                             person.id, person.name.split()[0],
+                                             due=datetime.fromisoformat(response.due))
+                    resolution = 'delegate'
+                else:
+                    if not ADDRESS.fullmatch(email.reply_address):
+                        raise ValueError('В письме нет адреса для ответа.')
+                    draft = self._queue_reply(db, queue_key, 'approved_reply' if managed else 'mail_reply', email,
+                                              f'Re: {email.subject}', response.text, now, cc=response.cc)
+                    resolution = 'approved_proposal' if managed else 'reply'
+            response = replace(response, finished=now.astimezone(self.profile.timezone).strftime('%H:%M'),
+                               skipped=skip, draft=draft)
+            self._save_card_response(db, card.item, response)
+            db.executemany('UPDATE mail_items SET resolution=? WHERE id=?',
+                           ((resolution, row['id']) for row in group))
+            self._event(db, 'mail_decision', f'{resolution} · {email.subject}')
+            card = replace(card, response=response)
+        return card
+
+    def remember_mail_card(self, item: int, revision: int, remember: bool) -> MailCard:
+        with self.database() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            card = self._card(db, item)
+            response = card.response
+            if not response.finished or response.skipped or not response.edited or revision != response.revision:
+                raise ValueError('Сохранение для этой карточки недоступно.')
+            if response.remembered is not None:
+                return card
+            if remember:
+                email, proposal, text = card.mail, card.proposal, response.text
+                if response.assignee:
+                    key = DecisionKey('delegate', category_key(email.category) or 'входящие', response.assignee)
+                    if key != proposal.key:
+                        proposal = MailDecision(key, text)
+                    due = datetime.fromisoformat(response.due).astimezone(self.profile.timezone)
+                    text = text.removesuffix(f'\nЖду ответ до {due:%d.%m.%Y, %H:%M}.')
+                if text.strip():
+                    db.execute('INSERT INTO mail_card_templates VALUES (?, ?) '
+                               'ON CONFLICT(key) DO UPDATE SET body=excluded.body',
+                               (self._mail_template_key(email, proposal), text))
+                Corrections(db).remember_mail(self.profile.id, email, response.note)
+            response = replace(response, remembered=remember)
+            self._save_card_response(db, card.item, response)
+            return replace(card, response=response)
 
     def resolve_mail(self, item: int, outcome: str, route: str = '') -> str:
         proposal = self.mail_proposal(item)
@@ -1088,8 +1410,8 @@ class Service:
             self._queue_triage(db, key, email, Decision(Action.DELEGATE, result, 'leader', assignee))
         elif outcome in ('approve', 'reject'):
             result = 'Запрос утверждён руководителем.' if outcome == 'approve' else 'Запрос отклонён руководителем.'
-            if ADDRESS.fullmatch(email.from_email):
-                queue_mail(db, key, 'mail_decision', (email.from_email,), email.subject, result, self.clock())
+            if ADDRESS.fullmatch(email.reply_address):
+                self._queue_reply(db, key, 'mail_decision', email, email.subject, result, self.clock())
         else:
             raise ValueError('Неизвестное решение.')
         db.executemany('UPDATE mail_items SET resolution=? WHERE id=?',
@@ -1392,8 +1714,14 @@ class Service:
                     self._event(db, 'assignments_dispatched',
                                 f'Поручения разосланы · {count}. Встреч в календаре · {len(events)}')
             materialize(db, self.directory)
+        calendar_status = f'Встречи в календаре · {len(events)}.'
+        if events:
+            try:
+                self.flush_calendar()
+            except CalendarError:
+                calendar_status = f'В очереди на запись в календарь · {len(events)}.'
         return (f'Протокол утверждён. Поручения в реестре · {len(ids)}. '
-                f'Встречи в календаре · {len(events)}. Outlook-очередь готова.')
+                f'{calendar_status} Outlook-очередь готова.')
 
     def remind(self, today: date | None = None) -> int:
         with self.registry() as registry:

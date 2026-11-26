@@ -57,12 +57,17 @@ class FakeTelegram:
             self.fail = None
             raise NetworkError('Тестовый сбой Telegram')
         result = True
+        if action == 'voice-fixture.ogg':
+            return 200, b'fixture voice'
         if action == 'getMe':
             result = ME
+        elif action == 'getFile':
+            result = {'file_id': data['file_id'], 'file_unique_id': 'voice', 'file_path': 'voice-fixture.ogg'}
         elif action in {'sendMessage', 'editMessageText'}:
             chat_id, text = int(data['chat_id']), data['text']
             if data.get('parse_mode') == 'HTML':
-                fromstring(f'<message>{text}</message>')
+                fromstring('<message>' + text.replace('<blockquote expandable>', '<blockquote expandable="">')
+                           + '</message>')
                 text = telegram_visible_text(text)
             assert 0 < len(text.encode('utf-16-le')) // 2 <= 4096
             markup = data.get('reply_markup')
@@ -103,14 +108,17 @@ class FakeTelegram:
         }}, app.bot)
         await app.process_update(update)
 
-    async def say(self, app, thread, text, *, user_id=OWNER, chat=None, reply=None):
+    async def say(self, app, thread, text, *, user_id=OWNER, chat=None, reply=None, voice=False):
         chat = chat or GROUP_CHAT
         message = {'message_id': next(self.sequence), 'chat': chat, 'from': user(user_id), 'date': 1, 'text': text}
+        if voice:
+            del message['text']
+            message['voice'] = {'file_id': 'voice', 'file_unique_id': 'voice', 'duration': 1, 'file_size': 12}
         if thread is not None:
             message.update(message_thread_id=thread, is_topic_message=True)
         if reply:
             message['reply_to_message'] = reply
-        if text.startswith('/'):
+        if text and text.startswith('/'):
             command = text.partition(' ')[0]
             message['entities'] = [{'offset': 0, 'length': len(command), 'type': 'bot_command'}]
         update = Update.de_json({'update_id': next(self.sequence), 'message': message}, app.bot)
@@ -255,45 +263,58 @@ def test_leader_day_through_telegram_application(config, monkeypatch):
         try:
             await tick()
             plan = fake.find('План на', 2, button='d:expand:')
-            pin, = [data for action, data in fake.calls if action == 'pinChatMessage']
-            assert pin['message_id'] == plan['message_id']
-            autopilot = fake.find('Автопилот', 3, button='x:review:')
-            protected = fake.find(restricted.subject, 3, button='m:approve:')
-            assert plan['message_id'] < autopilot['message_id'] < protected['message_id']
+            summary = fake.find('Сегодня', 3, button='l:open:')
+            pinned = {data['message_id'] for action, data in fake.calls if action == 'pinChatMessage'}
+            assert pinned == {plan['message_id'], summary['message_id']}
+            assert len(fake.thread_messages(3)) == 1
             assert len([msg for msg in smtp_messages if 'расчёта 20' in msg['Subject']]) == 1
 
             await fake.press(app, plan, 'd:expand:')
             assert len(fake.thread_messages(2)) > 2
+            await fake.press(app, summary, 'l:open:')
+            protected = fake.find(restricted.subject, 3, button='m:approve:')
+            queue_id = protected['message_id']
             await fake.press(app, protected, 'm:approve:', user_id=456)
-            assert not any('Запрос утверждён' in msg['text'] for msg in fake.thread_messages(3))
+            assert 'Согласование отпуска' in fake.messages[queue_id]['text']
             await fake.press(app, protected, 'm:approve:')
-            fake.find('Запрос утверждён', 3)
-            await fake.press(app, autopilot, 'x:review:')
+            assert 'Очередь разобрана' in fake.messages[queue_id]['text']
+            await fake.press(app, fake.messages[summary['message_id']], 'l:show:auto:')
+            autopilot = fake.find('расчёта 20', 3, button='l:review:')
+            await fake.press(app, autopilot, 'l:review:')
             assert service.autonomy_rules()[0].confirmations == 10
             assert service.autonomy_rules()[0].review_required
 
             populate_mail(config, [routine, restricted, mail(22)])
             await tick()
+            assert len(fake.thread_messages(3)) == 2
+            await fake.press(app, fake.messages[summary['message_id']], 'l:open:')
             check = fake.find('расчёта 22', 3, button='m:edit:')
+            assert check['message_id'] == queue_id
             await fake.press(app, check, 'm:edit:')
-            prompt = fake.find('Введите исправленный текст', 3)
+            prompt = fake.find('Напиши или скажи голосом', 3)
+            assert prompt['message_id'] == check['message_id']
             await fake.say(app, 6, 'Что сделать?')
             assistant = fake.find('Создать личную задачу', 6, button='agent:confirm:')
             await fake.press(app, assistant, 'agent:confirm:')
             fake.find('Личная задача внесена в реестр', 6)
-            await fake.say(app, 3, 'Сверьте формулу без вложений.', reply=prompt)
+            await fake.say(app, 3, 'Здравствуйте! Сверьте формулу без вложений.', reply=prompt)
+            revised = fake.find('версия 2', 3, button='m:approve:')
+            assert revised['message_id'] == queue_id
+            await fake.press(app, revised, 'm:approve:')
+            await fake.press(app, fake.messages[queue_id], 'm:no:')
             assert service.autonomy_rules()[0].confirmations == 10
             assert service.autonomy_rules()[0].review_required
 
             populate_mail(config, [routine, restricted, mail(22), mail(23)])
             await tick()
+            await fake.press(app, fake.messages[summary['message_id']], 'l:open:')
             check = fake.find('расчёта 23', 3, button='m:approve:')
             await fake.press(app, check, 'm:approve:')
             assert service.autonomy_rules()[0].automatic
             populate_mail(config, [routine, restricted, mail(22), mail(23), mail(24)])
             await tick()
-            fake.find('расчёта 24', 3, button='x:review:')
-            assert len([data for action, data in fake.calls if action == 'pinChatMessage']) == 1
+            fake.find('расчёта 24', 3, button='l:review:')
+            assert len([data for action, data in fake.calls if action == 'pinChatMessage']) == 2
             assert any(action == 'editMessageText' and data['message_id'] == plan['message_id']
                        for action, data in fake.calls)
 
@@ -452,7 +473,7 @@ def test_bot_retains_leader_control_even_when_action_is_trusted(config, changes)
     assert service.autonomy_rules() == (before,)
 
 
-def test_send_failure_keeps_mail_card_and_plan_reuses_pinned_message(config, monkeypatch):
+def test_send_failure_keeps_mail_queue_and_reuses_pinned_messages(config, monkeypatch):
     populate_mail(config, [mail(40, category='кадры', subject='Оффер нового сотрудника')])
     fake = FakeTelegram()
 
@@ -478,7 +499,7 @@ def test_send_failure_keeps_mail_card_and_plan_reuses_pinned_message(config, mon
             await telegram.tick_chat(app.bot, config, OWNER, 'p01', DAY, workspace=reloaded)
             assert fake.find('План на', 2)['message_id'] == pinned['message_id']
             assert len(fake.thread_messages(2)) == len(fake.thread_messages(3)) == 1
-            assert sum(action == 'pinChatMessage' for action, _ in fake.calls) == 1
+            assert sum(action == 'pinChatMessage' for action, _ in fake.calls) == 2
         finally:
             await app.shutdown()
     run_async(scenario())

@@ -97,6 +97,7 @@ class Workspace:
     plan_pinned: bool = False
     plan_buttons: str | None = None
     plan_path: Path | None = field(default=None, repr=False, compare=False)
+    mail_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False, compare=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:

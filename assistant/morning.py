@@ -149,7 +149,7 @@ def build_plan(today: date, profile: Profile, calendar: str | Path | None, tasks
     events = read_calendar(calendar, profile.timezone) if calendar else ()
     day_events = sorted(
         (event for event in (*events, *extra_events)
-         if event.start < end and (event.end > start or event.end == event.start == start)),
+         if event.start < end and (event.end > start or start <= event.end == event.start)),
         key=lambda event: event.start,
     )
     meetings = []
@@ -236,7 +236,7 @@ def compact_text(value: str, limit: int) -> str:
 
 
 def telegram_visible_text(value: str) -> str:
-    return unescape(re.sub(r'</?(?:b|i|code|blockquote)>', '', value))
+    return unescape(re.sub(r'</?(?:b|i|code|blockquote(?: expandable)?)>', '', value))
 
 
 def telegram_html_pages(lines: list[str]) -> tuple[str, ...]:

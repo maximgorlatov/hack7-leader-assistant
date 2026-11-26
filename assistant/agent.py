@@ -789,6 +789,8 @@ class AgentTelegram:
         message = update.effective_message
         edit = context.chat_data.get(self.ui.state_key(update, 'edit'))
         quoted = getattr(message, 'reply_to_message', None)
+        if _telegram_file(message) is None and self.ui.mail_input(update, context, service):
+            return
         if (edit and edit[3] == _scope(service) and _telegram_file(message) is None
                 and (not self.ui.group_workspace(update) or getattr(quoted, 'message_id', None) == edit[4])):
             return

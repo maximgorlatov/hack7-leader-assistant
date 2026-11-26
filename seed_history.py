@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import closing
 from dataclasses import replace
 from datetime import date, datetime
+from html import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -21,17 +22,18 @@ from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 
 from assistant.autonomy import DecisionKey, Feedback, MailDecision, allowed, mail_decision_id
 from assistant.bot import (
-    _scope, _send, _text, send_assignment_notice, send_autonomy_report, send_draft,
-    send_followup_notice, send_mail_card, send_mail_summary, send_plan, send_welcome,
+    _scope, _send, _text, publish_mail_flow, send_assignment_notice, send_draft,
+    send_followup_notice, send_plan, send_welcome,
 )
 from assistant.chat import format_telegram_answer
 from assistant.delivery import ADDRESS
+from assistant.mail_flow import MailFlow, SECTION
 from assistant.mail_groups import mail_key
-from assistant.models import Action, Email
+from assistant.models import Email
 from assistant.morning import read_calendar, telegram_visible_text
 from assistant.profile_store import atomic_write
 from assistant.protocols import parse_protocol
-from assistant.service import Service, _decision
+from assistant.service import Service
 from assistant.settings import Settings
 from assistant.topics import Event, Workspace
 
@@ -56,6 +58,8 @@ class Journal:
         }
         if self.data['scope'] != scope:
             raise ValueError('Журнал seed_history относится к другому demo-прогону.')
+        if not self.data.get('mail_flow'):
+            self.data.update(mail_flow=True, completed=False)
 
     def save(self) -> None:
         atomic_write(self.path, json.dumps(self.data, ensure_ascii=False, indent=2).encode())
@@ -70,6 +74,8 @@ class Publication:
     def __init__(self, bot, journal: Journal, key: str, *, history: bool = False) -> None:
         self.bot, self.journal, self.key, self.history = bot, journal, key, history
         self.page = 0
+        self.edit_message_text = bot.edit_message_text
+        self.pin_chat_message = bot.pin_chat_message
 
     async def send_message(self, chat_id: int, text: str, **kwargs):
         self.page += 1
@@ -107,6 +113,7 @@ class ExistingPlan:
 class PreviewBot:
     def __init__(self, plan_thread: int) -> None:
         self.plan_thread = plan_thread
+        self.threads = {}
         self.counts = Counter()
 
     def show(self, method: str, thread: int, text: str, reply_markup) -> None:
@@ -118,13 +125,15 @@ class PreviewBot:
 
     async def send_message(self, *, chat_id: int, message_thread_id: int, text: str, reply_markup=None, **kwargs):
         self.show('sendMessage', message_thread_id, text, reply_markup)
-        return SimpleNamespace(message_id=1000 + self.counts.total())
+        message_id = 1000 + self.counts.total()
+        self.threads[message_id] = message_thread_id
+        return SimpleNamespace(message_id=message_id)
 
     async def edit_message_text(self, *, chat_id: int, message_id: int, text: str, reply_markup=None, **kwargs):
-        self.show('editMessageText', self.plan_thread, text, reply_markup)
+        self.show('editMessageText', self.threads.get(message_id, self.plan_thread), text, reply_markup)
 
     async def pin_chat_message(self, **kwargs):
-        self.show('pinChatMessage', self.plan_thread, '', None)
+        self.show('pinChatMessage', self.threads.get(kwargs['message_id'], self.plan_thread), '', None)
         return True
 
 
@@ -145,14 +154,10 @@ def train(service: Service, email: Email, proposal: MailDecision, *, edit_source
             autonomy.record(proposal, mail_decision_id(edit_source), Feedback.EDITED, eligible=True)
 
 
-def mail_card(service: Service, email: Email, *, pending: bool = False) -> tuple:
+def mail_item(service: Service, email: Email) -> tuple[int, MailDecision | None]:
     with service.database() as db:
-        group = service._mail_groups(db)[mail_key(email)]
-        row = group[0]
-        decision = _decision(row)
-        if pending and (decision.action != Action.ASK or any(item['resolution'] for item in group)):
-            raise ValueError(f'В demo-состоянии письмо {email.id} уже обработано.')
-        return email, decision, row['id'], len(group), service._mail_proposal(db, row['id'])
+        item = service._mail_groups(db)[mail_key(email)][0]['id']
+        return item, service._mail_proposal(db, item)
 
 
 def check_plan(workspace: Workspace) -> None:
@@ -193,31 +198,35 @@ class Seed:
                               if email.received.date() == YESTERDAY and mail_key(email) in selected])
         for source_id in HISTORY:
             email = self.emails[source_id]
-            card = mail_card(service, email)
+            item, proposal = mail_item(service, email)
             if source_id == 'm008':
-                reply = card[-1]
+                if proposal is None:
+                    raise ValueError(f'Для письма {source_id} нет шаблона ответа.')
                 delegate = MailDecision(
                     DecisionKey('delegate', 'календарь', 'p08'),
                     'Проверить свободный слот на среду в 11:00 для статуса e-commerce и сверить защищённые блоки.',
                 )
-                train(service, email, reply)
+                train(service, email, proposal)
                 train(service, email, delegate)
-                report = service.execute_autonomous_mail(email, (reply, delegate), announce=False)
+                report = service.execute_autonomous_mail(email, (proposal, delegate), announce=False)
                 if report is None:
                     raise ValueError(f'Автопилот не выполнил {source_id}.')
-                await self.post(f'7/mail/{source_id}', Event.AUTONOMY_REPORT, send_autonomy_report,
-                                service, mail_decision_id(email), report, closed=True)
             elif source_id in ('m005', 'm012', 'm002'):
-                if source_id == 'm002':
-                    status = service.resolve_mail(card[2], 'delegate', 'sales')
-                else:
-                    service.resolve_mail(card[2], 'approve')
-                    status = '✅ Утверждено'
-                await self.post(f'7/mail/{source_id}', Event.MAIL_APPROVAL, send_mail_card,
-                                service, *card, status=status)
-            else:
-                await self.post(f'7/mail/{source_id}', Event.MAIL_APPROVAL, send_mail_summary,
-                                email, card[1], card[3])
+                preview = service.mail_card(item)
+                if source_id == 'm002' and not preview.response.assignee:
+                    preview = service.delegate_mail_card(preview.item, preview.response.revision, 'sales')
+                service.finish_mail_card(preview.item, preview.response.revision)
+        destination = self.workspace.destination(Event.MAIL_APPROVAL)
+        flow = MailFlow(service, destination.chat_id, destination.thread_id)
+        summary = flow.summary(day=YESTERDAY)
+        lines = [f'<b>{escape(summary.heading(historical=True))}</b>']
+        for name, label in SECTION.items():
+            section = [line.text for line in summary.lines if line.section == name]
+            if section:
+                lines.append(f'{escape(label)}\n<blockquote expandable>'
+                             + escape('\n'.join(section)) + '</blockquote>')
+        await self.post('7/mail/summary', Event.MAIL_APPROVAL, _send, '\n'.join(lines), parse_mode='HTML',
+                        disable_notification=True)
 
     def replay_mail_results(self) -> None:
         history = self.yesterday(17)
@@ -337,18 +346,12 @@ class Seed:
         report = service.execute_autonomous_mail(access, (auto,), announce=False)
         if report is None:
             raise ValueError(f'Автопилот не выполнил {access.id}.')
-        for source_id in (*APPROVALS, dashboard.id):
-            if self.journal.delivered(f'8/mail/{source_id}'):
-                continue
-            email = self.emails[source_id]
-            card = mail_card(service, email, pending=True)
-            review_required = card[-1] is not None and service.mail_needs_review(card[-1])
-            if source_id == dashboard.id and not review_required:
-                raise ValueError(f'В demo-состоянии нет ожидающей перепроверки для {source_id}.')
-            await self.post(f'8/mail/{source_id}', Event.MAIL_APPROVAL, send_mail_card,
-                            service, *card, review_required=review_required)
-        await self.post('8/mail/auto', Event.AUTONOMY_REPORT, send_autonomy_report,
-                        service, mail_decision_id(access), report)
+        destination = self.workspace.destination(Event.MAIL_APPROVAL)
+        flow = MailFlow(service, destination.chat_id, destination.thread_id)
+        await publish_mail_flow(Publication(self.bot, self.journal, '8/mail/summary'), destination, service, alerts=False)
+        for line in flow.summary().lines:
+            if line.urgent:
+                service.mark_telegram_sent(f'urgent:{line.item}')
 
     async def live_meeting(self) -> None:
         event, recipients = self.meeting(LIVE_MEETING, TODAY)
@@ -416,6 +419,9 @@ def copy_preview(settings: Settings, profile: str, workspace: Workspace, root: P
         with closing(sqlite3.connect(source.resolve().as_uri() + '?mode=ro', uri=True)) as origin, \
              closing(sqlite3.connect(target)) as destination:
             origin.backup(destination)
+            with destination:
+                if destination.execute("SELECT 1 FROM sqlite_master WHERE name='mail_flow_sessions'").fetchone():
+                    destination.execute('DELETE FROM mail_flow_sessions')
     link_profiles(active.state, demo.state)
     path = root / 'telegram-plan.json'
     if workspace.plan_path and workspace.plan_path.is_file():

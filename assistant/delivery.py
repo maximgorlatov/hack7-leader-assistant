@@ -6,7 +6,8 @@ import re
 import smtplib
 import sqlite3
 import ssl
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email import policy
 from email.message import EmailMessage
@@ -14,6 +15,7 @@ from email.parser import BytesParser
 from email.utils import format_datetime, getaddresses
 from pathlib import Path
 
+from .imap_mail import IDS, ImapMailbox
 from .profile_store import atomic_write
 
 SCHEMA = '''
@@ -30,6 +32,11 @@ CREATE TABLE IF NOT EXISTS retired_mail_artifacts (key TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS smtp_deliveries (
     artifact TEXT NOT NULL, address TEXT NOT NULL, PRIMARY KEY (artifact, address)
 );
+CREATE TABLE IF NOT EXISTS smtp_sent_copies (
+    artifact TEXT PRIMARY KEY, content BLOB NOT NULL, appended INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS smtp_drafts (artifact TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS caldav_deliveries (artifact TEXT PRIMARY KEY);
 '''
 ADDRESS = re.compile(r'[^\s@<>;,]+@[^\s@<>;,]+\.[^\s@<>;,]+')
 
@@ -40,39 +47,56 @@ class MailTransport:
     port: int
     sender: str
     username: str
-    password: str
+    password: str = field(repr=False)
     recipients: dict[str, str]
+    allow_to: frozenset[str] | None = None
+    mailbox: ImapMailbox | None = None
 
     @classmethod
-    def from_config(cls, config: dict) -> MailTransport | None:
-        if not (host := config.get('ASSISTANT_SMTP_HOST')):
+    def from_config(cls, config: dict, *, mailbox: ImapMailbox | None = None) -> MailTransport | None:
+        host = config.get('ASSISTANT_SMTP_HOST') or ('smtp.yandex.ru' if mailbox else '')
+        if not host:
             return None
-        sender = config.get('ASSISTANT_SMTP_FROM') or ''
+        username = config.get('ASSISTANT_SMTP_USER') or (mailbox.user if mailbox else '')
+        password = config.get('ASSISTANT_SMTP_PASSWORD') or (mailbox.password if mailbox else '')
+        sender = config.get('ASSISTANT_SMTP_FROM') or (username if mailbox else '')
         port = int(config.get('ASSISTANT_SMTP_PORT') or '465')
         recipients = json.loads(config.get('ASSISTANT_SMTP_RECIPIENTS') or '{}')
-        if not ADDRESS.fullmatch(sender) or not isinstance(recipients, dict) or not recipients:
+        raw_allow = config.get('ASSISTANT_MAIL_ALLOW_TO')
+        allow_to = (frozenset(value.lstrip('@').casefold()
+                              for value in re.split(r'[,;\s]+', raw_allow or '') if value)
+                    if raw_allow is not None or mailbox else None)
+        if not ADDRESS.fullmatch(sender) or not isinstance(recipients, dict) or (
+            allow_to is None and not recipients
+        ):
             raise ValueError('Для SMTP укажите отправителя и адреса тестовых получателей.')
         if any(not isinstance(target, str) or not ADDRESS.fullmatch(source) or not ADDRESS.fullmatch(target)
                for source, target in recipients.items()):
             raise ValueError('ASSISTANT_SMTP_RECIPIENTS должен сопоставлять email с email.')
-        username, password = (config.get(key) or '' for key in ('ASSISTANT_SMTP_USER', 'ASSISTANT_SMTP_PASSWORD'))
         if not 0 < port < 65536 or bool(username) != bool(password):
             raise ValueError('Проверьте порт, пользователя и пароль SMTP.')
         return cls(host, port, sender, username, password,
-                   {source.casefold(): target for source, target in recipients.items()})
+                   {source.casefold(): target for source, target in recipients.items()}, allow_to, mailbox)
 
-    def flush(self, db: sqlite3.Connection) -> None:
-        queue = []
-        sent = set(map(tuple, db.execute('SELECT artifact, address FROM smtp_deliveries')))
-        for row in db.execute("SELECT key, recipient, content FROM artifacts WHERE folder='outbox' ORDER BY rowid"):
-            addresses = tuple(dict.fromkeys(self.recipients[address.casefold()]
-                                            for _, address in getaddresses([row['recipient']])
-                                            if address.casefold() in self.recipients))
-            for address in addresses:
-                if (row['key'], address) not in sent:
-                    queue.append((row['key'], address, row['content']))
-        if not queue:
-            return
+    def _allowed(self, address: str) -> bool:
+        address = address.casefold()
+        return bool(ADDRESS.fullmatch(address) and (
+            self.allow_to is None or address in self.allow_to or address.rpartition('@')[2] in self.allow_to
+        ))
+
+    def _target(self, address: str) -> str | None:
+        address = address.casefold()
+        return self.recipients.get(address, address if self.allow_to is not None else None)
+
+    def addresses(self, recipients: str) -> tuple[str, ...]:
+        source = [address for _, address in getaddresses([recipients])]
+        addresses = [self._target(address) for address in source]
+        if self.allow_to is not None and any(not address or not self._allowed(address) for address in addresses):
+            return ()
+        return tuple(dict.fromkeys(address for address in addresses if address))
+
+    @contextmanager
+    def connect(self):
         context = ssl.create_default_context()
         options = {'host': self.host, 'port': self.port, 'timeout': 10}
         client = (smtplib.SMTP_SSL(**options, context=context) if self.port == 465 else smtplib.SMTP(**options))
@@ -81,27 +105,95 @@ class MailTransport:
                 client.starttls(context=context)
             if self.username:
                 client.login(self.username, self.password)
+            yield client
+
+    def flush(self, db: sqlite3.Connection) -> None:
+        queue = []
+        sent = set(map(tuple, db.execute('SELECT artifact, address FROM smtp_deliveries')))
+        rows = db.execute("SELECT key, recipient, content FROM artifacts WHERE folder='outbox' "
+                          'AND key NOT IN (SELECT artifact FROM smtp_drafts) ORDER BY rowid').fetchall()
+        with db:
+            for row in rows:
+                key = row['key']
+                addresses = self.addresses(row['recipient'])
+                if not addresses and self.allow_to is not None:
+                    db.execute('INSERT OR IGNORE INTO smtp_drafts VALUES (?)', (key,))
+                    continue
+                remaining = tuple(address for address in addresses if (key, address) not in sent)
+                if self.mailbox and remaining:
+                    queue.append((key, addresses, row['content']))
+                else:
+                    queue.extend((key, (address,), row['content']) for address in remaining)
+        if queue:
             parser = BytesParser(policy=policy.SMTP)
-            for key, address, content in queue:
-                message = parser.parsebytes(content)
-                message.replace_header('From', self.sender)
-                message.replace_header('To', address)
-                client.send_message(message, from_addr=self.sender, to_addrs=[address])
-                with db:
-                    db.execute('INSERT OR IGNORE INTO smtp_deliveries VALUES (?, ?)', (key, address))
+            with self.connect() as client:
+                for key, addresses, content in queue:
+                    with db:
+                        db.execute('BEGIN IMMEDIATE')
+                        delivered = {row[0] for row in db.execute(
+                            'SELECT address FROM smtp_deliveries WHERE artifact=?', (key,),
+                        )}
+                        pending = [address for address in addresses if address not in delivered]
+                        if not pending or db.execute('SELECT 1 FROM smtp_drafts WHERE artifact=?', (key,)).fetchone():
+                            continue
+                        message = parser.parsebytes(content)
+                        message.replace_header('From', self.sender)
+                        if self.mailbox:
+                            message.replace_header('Message-ID', f'<{artifact_id(key)}@{self.sender.rpartition("@")[2]}>')
+                        if message['Cc']:
+                            for header in ('To', 'Cc'):
+                                mapped = tuple(dict.fromkeys(
+                                    target for _, source in getaddresses([message[header] or ''])
+                                    if (target := self._target(source))
+                                ))
+                                del message[header]
+                                if mapped:
+                                    message[header] = ', '.join(mapped)
+                        else:
+                            message.replace_header('To', ', '.join(addresses))
+                        refused = client.send_message(message, from_addr=self.sender, to_addrs=pending) or {}
+                        db.executemany('INSERT INTO smtp_deliveries VALUES (?, ?)',
+                                       ((key, address) for address in pending if address not in refused))
+                        if self.mailbox and not refused:
+                            db.execute('INSERT OR IGNORE INTO smtp_sent_copies VALUES (?, ?, 0)',
+                                       (key, message.as_bytes()))
+        if self.mailbox:
+            self._append_sent(db)
+
+    def _append_sent(self, db: sqlite3.Connection) -> None:
+        pending = db.execute('SELECT artifact FROM smtp_sent_copies WHERE appended=0').fetchall()
+        for key, in pending:
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                result = db.execute('SELECT content FROM smtp_sent_copies WHERE artifact=? AND appended=0',
+                                    (key,)).fetchone()
+                if result:
+                    self.mailbox.append_sent(result[0], datetime.now(UTC))
+                    db.execute('UPDATE smtp_sent_copies SET appended=1 WHERE artifact=?', (key,))
 
 
 def queue_mail(db: sqlite3.Connection, key: str, kind: str, recipients: tuple[str, ...],
-               subject: str, text: str, now: datetime) -> None:
+               subject: str, text: str, now: datetime, *, cc: tuple[str, ...] = (),
+               in_reply_to: str = '', references: str = '', draft: bool = False) -> None:
     message = EmailMessage(policy=policy.SMTP)
     message['From'] = 'ИИ-помощник <assistant@outlook.invalid>'
     message['To'] = ', '.join(recipients)
+    if cc:
+        message['Cc'] = ', '.join(cc)
     message['Subject'] = ' '.join(subject.split())
     message['Date'] = format_datetime(now)
     message['Message-ID'] = f'<{artifact_id(key)}@outlook.invalid>'
+    if IDS.fullmatch(in_reply_to):
+        message['In-Reply-To'] = in_reply_to
+        chain = [value for value in dict.fromkeys(IDS.findall(references)) if value != in_reply_to]
+        message['References'] = ' '.join((*chain, in_reply_to))
+    if draft:
+        message['X-Unsent'] = '1'
     message.set_content(text)
     db.execute('INSERT OR IGNORE INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?)',
-               (key, 'outbox', kind, message['To'], message['Subject'], now.isoformat(), message.as_bytes()))
+               (key, 'outbox', kind, ', '.join((*recipients, *cc)), message['Subject'], now.isoformat(), message.as_bytes()))
+    if draft:
+        db.execute('INSERT OR IGNORE INTO smtp_drafts VALUES (?)', (key,))
 
 
 def artifact_id(key: str) -> str:

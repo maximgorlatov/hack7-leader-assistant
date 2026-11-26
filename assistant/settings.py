@@ -18,7 +18,10 @@ EXTERNAL_SETTINGS = (
     'CHAT_PROVIDER', 'CLAUDE_BIN', 'CLAUDE_MODEL', 'ASSISTANT_PROTOCOLS',
     'ASSISTANT_TOPICS', 'ASSISTANT_TOPIC_OWNER', 'ASSISTANT_MEETING_OUTPUT',
     'ASSISTANT_SMTP_HOST', 'ASSISTANT_SMTP_PORT', 'ASSISTANT_SMTP_FROM', 'ASSISTANT_SMTP_USER',
-    'ASSISTANT_SMTP_PASSWORD', 'ASSISTANT_SMTP_RECIPIENTS',
+    'ASSISTANT_SMTP_PASSWORD', 'ASSISTANT_SMTP_RECIPIENTS', 'ASSISTANT_MAIL_ALLOW_TO',
+    'ASSISTANT_MAIL_SOURCE', 'ASSISTANT_IMAP_HOST', 'ASSISTANT_IMAP_PORT',
+    'ASSISTANT_IMAP_USER', 'ASSISTANT_IMAP_PASSWORD', 'ASSISTANT_CALENDAR_SOURCE',
+    'ASSISTANT_CALDAV_URL', 'ASSISTANT_CALDAV_USER', 'ASSISTANT_CALDAV_PASSWORD',
 )
 
 
@@ -40,6 +43,14 @@ class Settings:
     topic_owner: int = 100000001
     meeting_output: Path | None = None
     managed_mail: bool = False
+    mail_source: str = 'csv'
+    calendar_source: str = 'ics'
+
+    def __post_init__(self) -> None:
+        if self.mail_source not in ('csv', 'imap'):
+            raise ValueError('ASSISTANT_MAIL_SOURCE: csv или imap.')
+        if self.calendar_source not in ('ics', 'caldav'):
+            raise ValueError('ASSISTANT_CALENDAR_SOURCE: ics или caldav.')
 
     @classmethod
     def load(cls, env_file: Path = Path('.env'), *, demo: bool = False) -> Settings:
@@ -56,6 +67,8 @@ class Settings:
             topic_owner=int(config.get('ASSISTANT_TOPIC_OWNER') or '100000001'),
             meeting_output=Path(config.get('ASSISTANT_MEETING_OUTPUT') or 'meeting-output'),
             managed_mail=True,
+            mail_source='csv' if demo else config.get('ASSISTANT_MAIL_SOURCE') or 'csv',
+            calendar_source='ics' if demo else config.get('ASSISTANT_CALENDAR_SOURCE') or 'ics',
         )
 
     def dotenv(self) -> dict:
