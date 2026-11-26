@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import date
@@ -12,7 +13,9 @@ from .assignment_matching import match_candidates, unambiguous
 from .embeddings import Embeddings
 from .memory import Source
 from .profile import Profile
-from .protocols import Mention, Protocol, known_owner
+from .protocols import Mention, Protocol, known_owner, parse_protocol
+
+WRAPUP_SOURCE_PREFIX = 'meeting-wrapup:'
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS assignment_protocols (
@@ -103,6 +106,13 @@ class MatchReview:
     candidate_locator: str
 
 
+@dataclass(frozen=True)
+class PendingAssignment:
+    draft_id: int
+    revision: int
+    mention: Mention
+
+
 class Registry:
     def __init__(self, database: str | Path | sqlite3.Connection, profile: Profile, embeddings: Embeddings) -> None:
         if isinstance(database, sqlite3.Connection) and database.in_transaction:
@@ -156,6 +166,21 @@ class Registry:
                 closed = latest.day if latest.completed else None
             results.append(Assignment(task_id, tuple(mentions), closed))
         return tuple(results)
+
+    def pending(self) -> tuple[PendingAssignment, ...]:
+        """Read staged wrapups from the same draft that is edited and approved."""
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='drafts'").fetchone() is None:
+            return ()
+        rows = self.db.execute(
+            "SELECT id, revision, body, meeting_day FROM drafts WHERE source LIKE ? AND status!='approved' ORDER BY id",
+            (f'{WRAPUP_SOURCE_PREFIX}%',),
+        )
+        return tuple(
+            PendingAssignment(item, revision, mention)
+            for item, revision, body, day in rows
+            for mention in parse_protocol(body, f'telegram/protocol-{item}.txt',
+                                         meeting_day=date.fromisoformat(day)).mentions
+        )
 
     def approve(self, protocol: Protocol, *, links: dict[str, str] | None = None) -> tuple[str, ...]:
         """Atomically register the approved source. Its file identity is stable across retries."""
@@ -217,8 +242,7 @@ class Registry:
         ))
 
     def close(self, task_id: str, on: date) -> None:
-        with self.db:
-            self.db.execute('BEGIN IMMEDIATE')
+        with self._write():
             task = next((task for task in self.assignments(on) if task.id == task_id), None)
             if task is None:
                 raise ValueError(f'Поручение {task_id} ещё не появилось на {on} в этом профиле')
@@ -240,7 +264,8 @@ class Registry:
             'WHERE profile_id=? ORDER BY rowid', (self.profile.id,),
         ))
 
-    def dispatch(self, file: str, today: date) -> tuple[Notice, ...]:
+    def dispatch(self, file: str, today: date, *,
+                 render: Callable[[str, str, str], str] | None = None) -> tuple[Notice, ...]:
         with self._write():
             approved = self.db.execute(
                 'SELECT 1 FROM assignment_protocols WHERE profile_id=? AND file=?',
@@ -256,8 +281,11 @@ class Registry:
                 recipient = task.owner if known_owner(task.owner) else self.profile.name
                 kind = 'assignment' if known_owner(task.owner) else 'assign_owner'
                 lead = 'Поручение' if kind == 'assignment' else 'Уточните исполнителя'
-                notice = Notice(kind, task.id, recipient,
-                                f'{lead} «{task.title}». Срок — {due or note or "требуется уточнить"}.')
+                deadline = str(due or note or 'требуется уточнить')
+                message = f'{lead} «{task.title}». Срок — {deadline}.'
+                if render and kind == 'assignment':
+                    message = render(task.title, recipient, deadline)
+                notice = Notice(kind, task.id, recipient, message)
                 if self._queue(notice, file, today):
                     notices.append(notice)
             return tuple(notices)

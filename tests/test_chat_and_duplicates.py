@@ -343,14 +343,46 @@ def test_assignment_confirmation_rolls_back_registry_and_queue_together(config, 
 def test_duplicate_decision_cards_and_batch_resolution(config):
     service = Service(config, 'p01', clock=lambda: NOW)
     bot = AsyncMock()
-    run_async(send_plan(bot, 123, service))
-    cards = [call.args[1] for call in bot.send_message.await_args_list
+    ui = TelegramUI(config, AsyncMock(), ())
+
+    async def open_plan():
+        await send_plan(bot, 123, service)
+        bot.send_message.assert_awaited_once()
+        summary = bot.send_message.await_args
+        assert summary.args[1] == ('☀️ <b>План на вторник, 8 декабря</b>\n'
+                                   '5 встреч · 5 решений · 2 просрочено')
+        button, = summary.kwargs['reply_markup'].inline_keyboard[0]
+        assert button.text == 'Показать всё'
+        query = SimpleNamespace(data=button.callback_data, answer=AsyncMock(), edit_message_reply_markup=AsyncMock())
+        update = SimpleNamespace(callback_query=query, effective_chat=SimpleNamespace(id=123, type='private'))
+        await ui.callback(update, SimpleNamespace(bot=bot))
+        query.edit_message_reply_markup.assert_awaited_once_with(reply_markup=None)
+
+        agenda, first_card = bot.send_message.await_args_list[1:3]
+        buttons = [agenda.kwargs['reply_markup'].inline_keyboard[0][0],
+                   first_card.kwargs['reply_markup'].inline_keyboard[0][0]]
+        for button in buttons:
+            query.data = button.callback_data
+            await ui.callback(update, SimpleNamespace(bot=bot))
+            await ui.callback(update, SimpleNamespace(bot=bot))
+
+    run_async(open_plan())
+    expanded = bot.send_message.await_args_list[1:]
+    cards = [call.args[1] for call in expanded
              if (markup := call.kwargs.get('reply_markup'))
              and any(button.callback_data.startswith('m:approve:') for row in markup.inline_keyboard for button in row)]
     assert len(cards) == 5
-    assert all('Предлагаемый ответ' in card for card in cards)
-    assert sum('Перераспределение бюджета Q1 (3 одинаковых письма)' in card for card in cards) == 1
-    assert 'Перераспределение бюджета Q1 (3 одинаковых письма)' in bot.send_message.await_args_list[0].args[1]
+    assert all('✉️ Предлагаемый ответ' in card for card in cards)
+    assert [card.split()[0] for card in cards] == ['🤝', '🎤', '👤', '👤', '💰']
+    budget, = (card for card in cards if card.startswith('💰'))
+    assert '<b>Перераспределение бюджета Q1</b>' in budget
+    assert 'Наталья Павлова · <i>×3 одинаковых письма</i>' in budget
+    assert any('<b>Что нужно:</b> согласовать отпуск' in card for card in cards)
+    assert 'Перераспределение бюджета Q1</b> — Наталья Павлова,' in expanded[0].args[1]
+    assert '🔔 Что уточнить перед встречами' in expanded[0].args[1]
+    assert '<code>11:00</code> — <b>Партнёрский канал: воронка</b>' in expanded[0].args[1]
+    assert all('m013' not in card for card in cards)
+    assert len(artifacts(service, 'mail_reply')) == len(artifacts(service, 'meeting_reminder')) == 1
     initial, ids = service.plan()
     assert sum(initial.approval_counts.values()) == 9
     service.resolve_mail(ids['m015'], 'approve')

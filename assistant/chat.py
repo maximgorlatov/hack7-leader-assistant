@@ -3,12 +3,17 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from html import escape
+from typing import TYPE_CHECKING, overload
 
 from .models import normalize
 from .providers import ChatProvider, ClaudeProvider, ProviderError
 from .service import ChatAction, Service
+
+if TYPE_CHECKING:
+    from .agent import AgentOptions, AgentReply
 
 LOG = logging.getLogger(__name__)
 INSTRUCTIONS = """Ты собеседник руководителя. Отвечай на вопрос из question по-русски, по делу.
@@ -103,16 +108,19 @@ def build_chat_prompt(service: Service, question: str, *, include_instructions: 
     return f'{INSTRUCTIONS}\n{data}' if include_instructions else data
 
 
-def _display_names(text: str, context: dict) -> str:
-    titles = dict(context['people'])
-    titles.update((item['id'], f'«{item["title"]}»') for key in ('tasks', 'assignments') for item in context[key])
-    for key in ('mail_waiting_for_decision', 'mail_processed_or_unreviewed'):
-        for mail in context[key]:
-            titles.update((item, f'«{mail["subject"]}»') for item in (mail['id'], *mail.get('copies', ())))
+def _reference_names(people: dict[str, str], tasks, assignments, mail) -> dict[str, str]:
+    names = {key.casefold(): name for key, name in people.items()}
+    for item in (*tasks, *assignments):
+        names[item['id'].casefold()] = f'«{item["title"]}»'
+    for item in mail:
+        names.update((key.casefold(), f'«{item["subject"]}»') for key in (item['id'], *item.get('copies', ())))
+    return names
 
+
+def _display_names(text: str, names: dict[str, str]) -> str:
     def replace_reference(match: re.Match) -> str:
         key = match[0]
-        return (titles.get(key.casefold()) or
+        return (names.get(key.casefold()) or
                 (key if key[0].isupper() else {'m': 'письмо', 'p': 'сотрудник'}.get(key[0], 'задача')))
 
     return _REFERENCE.sub(replace_reference, text)
@@ -187,27 +195,34 @@ def _parse_answer(response: str) -> tuple[str, ChatAction | None]:
     return answer.strip(), action
 
 
-def answer_question(service: Service, question: str, providers: tuple[ChatProvider, ...]) -> ChatReply:
+@overload
+def answer_question(service: Service, question: str, providers: tuple[ChatProvider, ...], *,
+                    agent: None = None) -> ChatReply: ...
+
+
+@overload
+def answer_question(service: Service, question: str, providers: tuple[ChatProvider, ...], *,
+                    agent: AgentOptions) -> AgentReply: ...
+
+
+def answer_question(service: Service, question: str, providers: tuple[ChatProvider, ...], *,
+                    agent: AgentOptions | None = None) -> ChatReply | AgentReply:
+    if agent is not None:
+        from .agent import answer_with_agent
+        return answer_with_agent(service, question, providers, agent, fallback=_answer_once)
+    return _answer_once(service, question, providers)
+
+
+def _answer_once(
+    service: Service, question: str, providers: tuple[ChatProvider, ...], *,
+    save_turn: Callable[[str, str, ChatAction | None], tuple[int, str] | None] | None = None,
+) -> ChatReply:
+    save_turn = save_turn or service.save_chat_turn
     context, waiting = _chat_context(service, question)
     data = _chat_prompt(context)
-    question_text = normalize(question)
-
-    def offers(action: ChatAction | None = None) -> dict:
-        show_mail = _MAIL_QUESTION.search(question_text) and (action is None or action.kind not in ('reply', 'delegate'))
-        mail = tuple((item['reply_key'], item['subject'], item['draft'])
-                     for item in waiting if 'reply_key' in item
-                     and (show_mail or
-                          (action and action.kind == 'suggest_reply'
-                           and action.mail_id in (item['id'], *item.get('copies', ())))))
-        reminders = tuple((item['key'], f'{item["meeting"]["start"]:%H:%M} · {item["meeting"]["title"]}\n'
-                           f'{item["task"]} · срок {item["due"]:%d.%m.%Y} истёк. {item["owner"]}')
-                          for item in context['day_plan']['meeting_reminders']
-                          if (_PLAN_QUESTION.search(question_text) or
-                              (action and action.kind == 'remind' and action.key == item['key'])))
-        commitments = (tuple(item['reminder'] for item in context['day_plan']['commitments'])
-                       if _COMMITMENT_QUESTION.search(question_text) else ())
-        return {'mail_offers': mail, 'reminders': reminders, 'commitments': commitments}
-
+    day_plan = context['day_plan']
+    names = _reference_names(context['people'], context['tasks'], context['assignments'],
+                             (*waiting[:15], *context['mail_processed_or_unreviewed']))
     for provider in providers:
         try:
             if isinstance(provider, ClaudeProvider):
@@ -215,21 +230,43 @@ def answer_question(service: Service, question: str, providers: tuple[ChatProvid
             else:
                 response = provider.respond(f'{INSTRUCTIONS}\n{data}')
             answer, action = _parse_answer(response)
-            answer = _display_names(answer, context)
+            answer = _display_names(answer, names)
             formatted = format_telegram_answer(answer)
             if not formatted:
                 raise ValueError('Пустой ответ после форматирования.')
         except (ProviderError, ValueError, TypeError, KeyError, AttributeError) as exc:
             LOG.warning('Сбой собеседника %s (%s)', type(provider).__name__, type(exc).__name__)
             continue
-        proactive = offers(action)
+        proactive = _proactive_offers(question, day_plan, waiting, (action,) if action else ())
         if action is not None:
             if action.kind in ('suggest_reply', 'remind'):
                 action = None
             elif action.body:
-                action = replace(action, body=_display_names(action.body, context))
-        proposal = service.save_chat_turn(question, answer, action)
+                action = replace(action, body=_display_names(action.body, names))
+        proposal = save_turn(question, answer, action)
         if action is not None and proposal is None:
             formatted += '\n\nНе удалось подготовить действие. Уточните письмо или исполнителя.'
         return ChatReply(formatted, proposal, **proactive)
-    return ChatReply('Модель сейчас не смогла ответить. План доступен через /plan.', **offers())
+    return ChatReply('Модель сейчас не смогла ответить. План доступен через /plan.',
+                     **_proactive_offers(question, day_plan, waiting))
+
+
+def _proactive_offers(question: str, day_plan: dict, waiting: list[dict],
+                      actions: tuple[ChatAction, ...] = ()) -> dict:
+    question_text = normalize(question)
+    show_mail = _MAIL_QUESTION.search(question_text) and not any(
+        action.kind in ('reply', 'delegate') for action in actions
+    )
+    suggested_mail = {action.mail_id for action in actions if action.kind == 'suggest_reply'}
+    suggested_reminders = {action.key for action in actions if action.kind == 'remind'}
+    show_reminders = _PLAN_QUESTION.search(question_text)
+    mail = tuple((item['reply_key'], item['subject'], item['draft'])
+                 for item in waiting if 'reply_key' in item and
+                 (show_mail or suggested_mail.intersection((item['id'], *item.get('copies', ())))))
+    reminders = tuple((item['key'], f'{item["meeting"]["start"]:%H:%M} · {item["meeting"]["title"]}\n'
+                       f'{item["task"]} · срок {item["due"]:%d.%m.%Y} истёк. {item["owner"]}. {item["basis"]}')
+                      for item in day_plan['meeting_reminders']
+                      if show_reminders or item['key'] in suggested_reminders)
+    commitments = (tuple(item['reminder'] for item in day_plan['commitments'])
+                   if _COMMITMENT_QUESTION.search(question_text) else ())
+    return {'mail_offers': mail, 'reminders': reminders, 'commitments': commitments}

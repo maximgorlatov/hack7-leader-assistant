@@ -23,6 +23,7 @@ rhythm:
   morning: '08:30'
   weekly: Пятница, 17:00
 authority:
+  meeting_promises: [remind_internal]
   expense_limit_rub: 20000
 reminder_days: 2
 operations_assignee: p08

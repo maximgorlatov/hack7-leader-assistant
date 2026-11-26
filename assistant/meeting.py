@@ -11,10 +11,12 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import date, datetime
+import wave
+from collections import deque
+from contextlib import AsyncExitStack
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
-from zoneinfo import ZoneInfo
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from playwright.async_api import Error as BrowserError
@@ -22,11 +24,17 @@ from playwright.async_api import Page, async_playwright
 from websockets.exceptions import WebSocketException
 
 from .embeddings import HashEmbeddings
+from .delivery import ADDRESS
 from .memory import Memory
+from .meeting_promises import ADDRESSED, WRAPUP, answer_meeting_request
 from .meeting_protocol import Meeting, finalize
-from .meeting_services import Deepgram, Voice, gemini_key
-from .models import DEFAULT_PROFILE
+from .meeting_services import SAMPLE_RATE, Deepgram, Segment, Voice
+from .meeting_wrapup import compose_wrapup
 from .profile import load_profile
+from .profile_store import atomic_write
+from .protocols import parse_protocol
+from .service import Service
+from .settings import Settings
 
 ORIGIN = 'https://telemost.yandex.ru'
 FRAMES = ('mouth_closed', 'mouth_open_small', 'mouth_round', 'mouth_open_wide', 'eyes_closed')
@@ -168,6 +176,7 @@ class Turn:
         self.heard = False
         self.addressed = False
         self.ignore_until = 0.0
+        self.requests: deque[str] = deque(maxlen=8)
 
     def hear(self, text: str) -> None:
         if time.monotonic() >= self.ignore_until:
@@ -176,9 +185,14 @@ class Turn:
 
     def start_speaking(self) -> None:
         self.ignore_until = float('inf')
+        self.heard = self.addressed = False
 
     def end_speaking(self) -> None:
         self.ignore_until = time.monotonic() + 0.8
+
+    def final(self, segment: Segment) -> None:
+        if time.monotonic() >= self.ignore_until and (match := ADDRESSED.search(segment.text)):
+            self.requests.append(match[1])
 
 
 def prepare(args, meeting: Meeting, leader: str) -> list[bytes]:
@@ -195,7 +209,8 @@ def prepare(args, meeting: Meeting, leader: str) -> list[bytes]:
 
 
 async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
-                        turn: Turn, clips: list[bytes]) -> str | None:
+                        turn: Turn, clips: list[bytes], service: Service,
+                        meeting: Meeting, folder: Path) -> str | None:
     started = time.monotonic()
     deadline = started + args.seconds if args.seconds else float('inf')
     absent_at = None
@@ -204,14 +219,39 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
     audio_announced = False
     video_announced = False
     spoken = 0
+    wrapped = False
+    recorded_lines = 0
+
+    async def play(clip: bytes) -> None:
+        nonlocal recorded_lines
+        recorded_lines += 1
+        atomic_write(folder / f'avatar-{recorded_lines:04d}.wav', clip)
+        await speak(page, clip)
+
+    async def respond(request: str) -> None:
+        if WRAPUP.fullmatch(request):
+            try:
+                day = date.fromisoformat(meeting.day)
+                summary = await asyncio.to_thread(compose_wrapup, meeting.title, day, tuple(stt.segments))
+                tasks = parse_protocol(summary.protocol, folder.name, meeting_day=day).mentions
+                lines = [f'Подвожу итог встречи. Поручений в черновике — {len(tasks)}.']
+                for task in tasks[:3]:
+                    if len(task.title) <= 140:
+                        lines.append(f'В черновике записано «{task.title}».')
+                lines.append('Исполнители и сроки указаны для утверждения в протоколе.')
+                phrase = ' '.join(lines)
+            except (ValueError, OSError, KeyError, TypeError, RuntimeError):
+                phrase = 'Устный итог недоступен. Запись встречи продолжается.'
+        else:
+            phrase = await asyncio.to_thread(answer_meeting_request, service, folder.name, request)
+        await play(await asyncio.to_thread(Voice(args.piper_model).say, phrase))
+
     try:
         while not stop.event.is_set():
             now = time.monotonic()
             if now >= deadline:
                 stop.set(deadline)
                 break
-            if stt.error:
-                return stt.error
             if await visible((page.get_by_text(ROOM_ERROR),)):
                 stop.set()
                 break
@@ -232,17 +272,29 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
                 print('Камера аватара подключена к WebRTC', flush=True)
                 video_announced = True
             if speech and speech.done():
-                await speech
+                try:
+                    await speech
+                except (ValueError, OSError, RuntimeError, BrowserError) as exc:
+                    print(f'Реплика аватара недоступна ({type(exc).__name__})', flush=True)
                 speech = None
                 turn.end_speaking()
                 question_at = time.monotonic() + 1.5
             quiet_ms = min(950, args.pause * 1000) if turn.addressed else args.pause * 1000
             first = spoken == 0
             ask = turn.heard and now >= question_at and status['quietMs'] >= quiet_ms
-            if clips and not speech and status['sendingAudio'] and (first or ask):
+            if not speech and status['sendingAudio'] and turn.requests and ask:
+                request = turn.requests.popleft()
+                is_wrapup = WRAPUP.fullmatch(request) is not None
+                if not is_wrapup or not wrapped:
+                    if is_wrapup:
+                        wrapped = True
+                        clips.clear()
+                    turn.start_speaking()
+                    speech = asyncio.create_task(respond(request))
+            elif clips and not speech and status['sendingAudio'] and (first or ask):
                 print('Озвучиваю представление' if first else f'Озвучиваю вопрос {spoken}', flush=True)
                 turn.start_speaking()
-                speech = asyncio.create_task(speak(page, clips.pop(0)))
+                speech = asyncio.create_task(play(clips.pop(0)))
                 spoken += 1
             try:
                 await asyncio.wait_for(stop.event.wait(), timeout=0.2)
@@ -281,34 +333,47 @@ async def disconnect(page: Page) -> None:
 
 
 async def record(page: Page, args, stop: Stop, meeting: Meeting, clips: list[bytes],
-                 stt: Deepgram, turn: Turn) -> None:
+                 stt: Deepgram, turn: Turn, service: Service) -> None:
     await page.context.expose_binding(
         'meetingPCM',
         lambda source, data: stt.feed(data) if source['page'] == page and source['frame'].url.startswith(ORIGIN + '/') else None,
     )
     await join_room(page, args, args.name, stop.event)
     print('Бот вошёл в Телемост', flush=True)
-    async with stt:
-        error = None
-        try:
-            await page.evaluate('() => window.meetingMedia.capture(true)')
-            if not args.manual_join:
-                await enable_devices(page, camera=True)
-            error = await watch_meeting(page, args, stop, stt, turn, clips)
-        except BrowserError:
-            if not page.is_closed():
-                error = 'Chromium потерял доступ к звуку встречи'
-        finally:
-            stop.set()
-            await stop_capture(page)
-            await asyncio.gather(disconnect(page), stt.finish())
-
-    error = error or stt.error
-    if not stt.audio_bytes:
-        error = error or 'Входящего звука WebRTC не было'
-    if not stt.segments:
-        error = error or 'Deepgram не вернул распознанных реплик'
-    folder = meeting.save_transcript(args.output, stt.segments, error=error)
+    folder = meeting.recording_folder(args.output)
+    error = None
+    try:
+        with wave.open(str(folder / 'recording.wav'), 'wb') as wav:
+            wav.setparams((1, 2, SAMPLE_RATE, 0, 'NONE', 'not compressed'))
+            stt.record = wav.writeframesraw
+            async with AsyncExitStack() as stack:
+                connected = False
+                try:
+                    await page.evaluate('() => window.meetingMedia.capture(true)')
+                    if not args.manual_join:
+                        await enable_devices(page, camera=True)
+                    try:
+                        await stack.enter_async_context(stt)
+                        connected = True
+                    except (OSError, TimeoutError, RuntimeError, WebSocketException) as exc:
+                        stt.error = stt.error or f'Deepgram недоступен ({type(exc).__name__})'
+                    error = await watch_meeting(page, args, stop, stt, turn, clips, service, meeting, folder)
+                except BrowserError:
+                    if not page.is_closed():
+                        error = 'Chromium потерял доступ к звуку встречи'
+                finally:
+                    stop.set()
+                    await stop_capture(page)
+                    await asyncio.gather(disconnect(page), *([stt.finish()] if connected else []))
+    finally:
+        error = error or stt.error
+        if not stt.audio_bytes:
+            error = error or 'Входящего звука WebRTC не было'
+        if not stt.segments:
+            error = error or 'Deepgram не вернул распознанных реплик'
+        elapsed = time.monotonic() - (stop.at or time.monotonic())
+        meeting.save_transcript(args.output, stt.segments, error=error, folder=folder,
+                                ended_at=datetime.now(UTC) - timedelta(seconds=max(elapsed, 0)))
     print(f'Диаризованных фрагментов: {len(stt.segments)}. Расшифровка: {folder / "transcript.json"}', flush=True)
     if error:
         raise RuntimeError(error)
@@ -339,13 +404,20 @@ async def browser_run(args) -> None:
     stop = Stop()
     turn = Turn()
     if not guest:
-        profile = load_profile(args.profile)
-        today = datetime.now(ZoneInfo('Europe/Moscow')).date()
-        meeting = Meeting(profile.id, args.title, today.isoformat())
-        stt = Deepgram(on_speech=turn.hear, keyterms=args.keyterm)
-        gemini_key()  # Also required for the protocol when Piper is used for voice.
+        settings = Settings.load(demo=args.demo)
+        service = Service(settings, load_profile(args.profile).id if args.profile else settings.dataset_profile)
+        profile = service.profile
+        today = datetime.now(profile.timezone).date()
+        args.output = args.output or settings.meeting_output
+        meeting = Meeting(profile.id, args.title, today.isoformat(), tuple(dict.fromkeys(args.recipient)), args.demo)
+        stt = Deepgram(on_speech=turn.hear, on_final=turn.final, keyterms=args.keyterm,
+                       api_key=settings.env().get('DEEPGRAM_API_KEY'))
         leader = args.leader or ('Ивана' if profile.name.split()[0] == 'Иван' else 'руководителя')
-        clips = await asyncio.to_thread(prepare, args, meeting, leader)
+        try:
+            clips = await asyncio.to_thread(prepare, args, meeting, leader)
+        except (RuntimeError, OSError, ValueError) as exc:
+            print(f'Вопросы и приветствие недоступны ({type(exc).__name__})', flush=True)
+            clips = []
     flags = ['--use-fake-device-for-media-stream', '--autoplay-policy=no-user-gesture-required',
              '--disable-background-timer-throttling', '--disable-renderer-backgrounding',
              '--disable-backgrounding-occluded-windows', '--mute-audio']
@@ -371,7 +443,7 @@ async def browser_run(args) -> None:
                     if guest:
                         await play_guest(page, args, stop)
                     else:
-                        await record(page, args, stop, meeting, clips, stt, turn)
+                        await record(page, args, stop, meeting, clips, stt, turn, service)
                 finally:
                     await browser.close()
     finally:
@@ -394,7 +466,9 @@ def main() -> int:
     commands = parser.add_subparsers(dest='command', required=True)
     run = commands.add_parser('run', help='Войти, озвучить вопросы и подготовить протокол')
     add_browser_args(run, name='ИИ-помощник')
-    run.add_argument('--profile', type=Path, default=DEFAULT_PROFILE)
+    run.add_argument('--profile', type=Path, help='Файл профиля из настроенного каталога')
+    run.add_argument('--demo', action='store_true', help='Сохранять обещания и протокол в демо-состояние')
+    run.add_argument('--recipient', action='append', default=[], help='Email участника для рассылки протокола')
     run.add_argument('--memory-db', type=Path, required=True)
     run.add_argument('--title', required=True, help='Тема встречи и ключ поиска прошлого протокола')
     run.add_argument('--leader', help='Имя руководителя в родительном падеже для приветствия')
@@ -404,7 +478,7 @@ def main() -> int:
     run.add_argument('--static', action='store_true', help='Статичный портрет')
     run.add_argument('--piper-model', type=Path, help='Локальная модель Piper вместо Gemini TTS')
     run.add_argument('--keyterm', action='append', default=[], help='Термин или имя для Deepgram')
-    run.add_argument('--output', type=Path, default=Path('meeting-output'))
+    run.add_argument('--output', type=Path)
 
     guest = commands.add_parser('guest', help='Озвучить тестовый WAV из отдельного браузера')
     add_browser_args(guest, name='Тестовый участник')
@@ -426,6 +500,8 @@ def main() -> int:
         parser.error('--join-timeout должен быть больше нуля')
     if args.command == 'run' and (args.pause <= 0 or args.seconds < 0):
         parser.error('--pause должен быть больше нуля, --seconds не может быть отрицательным')
+    if args.command == 'run' and any(not ADDRESS.fullmatch(address) for address in args.recipient):
+        parser.error('Укажите действительный email в --recipient.')
     if args.command == 'guest' and (args.delay < 0 or args.tail < 0):
         parser.error('--delay и --tail не могут быть отрицательными')
     try:

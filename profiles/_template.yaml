@@ -12,7 +12,9 @@ rhythm:
   morning: '08:30'
 timezone: Europe/Moscow
 authority:
+  meeting_promises: []
   expense_limit_rub: 0
+autonomy_threshold: 10
 reminder_days: 2
 operations_assignee: ''
 style: Коротко и по делу. Указывать владельца и следующий шаг.

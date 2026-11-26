@@ -16,6 +16,9 @@ EXTERNAL_SETTINGS = (
     'WEB_TOKEN', 'WEB_COOKIE_SECURE', 'DEEPGRAM_API_KEY',
     'MODEL_PROVIDER', 'CODEX_LIB_PATH', 'MODEL_NAME', 'MODEL_BASE_URL', 'MODEL_API_KEY',
     'CHAT_PROVIDER', 'CLAUDE_BIN', 'CLAUDE_MODEL', 'ASSISTANT_PROTOCOLS',
+    'ASSISTANT_TOPICS', 'ASSISTANT_TOPIC_OWNER', 'ASSISTANT_MEETING_OUTPUT',
+    'ASSISTANT_SMTP_HOST', 'ASSISTANT_SMTP_PORT', 'ASSISTANT_SMTP_FROM', 'ASSISTANT_SMTP_USER',
+    'ASSISTANT_SMTP_PASSWORD', 'ASSISTANT_SMTP_RECIPIENTS',
 )
 
 
@@ -33,6 +36,10 @@ class Settings:
     dataset: Path = DATASET
     dataset_profile: str = 'p01'
     demo: bool = False
+    topics: Path | None = None
+    topic_owner: int = 100000001
+    meeting_output: Path | None = None
+    managed_mail: bool = False
 
     @classmethod
     def load(cls, env_file: Path = Path('.env'), *, demo: bool = False) -> Settings:
@@ -45,6 +52,10 @@ class Settings:
             dataset=Path(config.get('ASSISTANT_DATASET') or DATASET),
             dataset_profile=checked_id(config.get('ASSISTANT_DATASET_PROFILE') or 'p01'),
             demo=demo,
+            topics=Path(config.get('ASSISTANT_TOPICS') or 'topics_group.json'),
+            topic_owner=int(config.get('ASSISTANT_TOPIC_OWNER') or '100000001'),
+            meeting_output=Path(config.get('ASSISTANT_MEETING_OUTPUT') or 'meeting-output'),
+            managed_mail=True,
         )
 
     def dotenv(self) -> dict:

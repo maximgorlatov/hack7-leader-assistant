@@ -10,6 +10,7 @@ from email.parser import BytesParser
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from xml.etree.ElementTree import fromstring
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -17,13 +18,15 @@ import pytest
 from telegram.constants import ParseMode
 
 from assistant import service as runtime
-from assistant.bot import TelegramUI, _scope, build_application, tick_chat
+from assistant.bot import TelegramUI, _scope, build_application, send_plan, tick_chat
 from assistant.demo import run_day
 from assistant.models import Action, Email
+from assistant.morning import MorningPlan
 from assistant.profile_store import Profiles
 from assistant.providers import CompatibleProvider, make_provider
 from assistant.service import Service
 from assistant.settings import Settings
+from assistant.triage import PEOPLE, Decision
 from assistant.voice import Deepgram
 from assistant.web import create_app
 
@@ -202,24 +205,105 @@ def test_scheduler_uses_chat_timezone_and_sends_only_once(settings):
         await tick_chat(bot, settings, 123, 'p01', at)
         messages = [call.args for call in bot.send_message.await_args_list]
         assert any(chat == 123 and '<b>План на' in message for chat, message in messages)
-        buttons = [
-            button for call in bot.send_message.await_args_list
-            if (markup := call.kwargs.get('reply_markup'))
-            for row in markup.inline_keyboard for button in row
-        ]
-        assert [button.text for button in buttons if button.callback_data.startswith('m:')][:4] == [
-            'Утвердить', 'Отклонить', 'Делегировать…', 'Поправить',
-        ]
-        assert any(button.callback_data.startswith('r:remind:') for button in buttons)
-        assert any(button.callback_data.startswith('s:reply:') for button in buttons)
+        summary, = bot.send_message.await_args_list
+        button, = summary.kwargs['reply_markup'].inline_keyboard[0]
+        assert button.text == 'Показать всё'
+        assert app.handlers[0][1].pattern.fullmatch(button.callback_data)
         count = bot.send_message.await_count
         await tick_chat(bot, settings, 123, 'p01', at)
         assert bot.send_message.await_count == count
 
-    run_async(scenario())
     app = build_application(settings, AsyncMock())
+    run_async(scenario())
     assert app.bot.defaults.parse_mode == ParseMode.HTML
     assert len(app.handlers[0]) == 3
+
+
+def test_short_plan_sends_decision_card_with_safe_html_and_reply_button(tmp_path):
+    email = Email('m009', MORNING, 'Мария <HR>', 'p06@company.example', 'коллега', 'p01@company.example',
+                  'Отпуск <b>сотрудника</b>', 'Запрос </blockquote> & 2026-12-26. ' + 'Подробности ' * 50, 'кадры')
+    reason = f'{PEOPLE} Для писем от {email.from_email} с темой «{email.subject}» — спросить руководителя. Уточнить <замену>'
+    decision = Decision(Action.ASK, reason, 'mandatory', draft='Спасибо & <ответ>.')
+    plan = MorningPlan(MORNING.date(), 'Иван', (), (), (), ((email, decision),), ())
+    service = SimpleNamespace(plan=lambda _: (plan, {'m009': 9}), profile=SimpleNamespace(id='p01'),
+                              directory=tmp_path, mail_proposal=lambda _: None)
+    bot = AsyncMock()
+    run_async(send_plan(bot, 123, service))
+    agenda, card = bot.send_message.await_args_list
+    assert agenda.kwargs.get('reply_markup') is None
+    assert '<b>✋ Нужно ваше решение</b>' in agenda.args[1]
+    for call in (agenda, card):
+        html = call.args[1]
+        assert call.kwargs['parse_mode'] == ParseMode.HTML
+        assert not re.search(r'\bm0\d\d\b|\b\d{4}-\d\d-\d\d\b', html)
+        assert 'p06@company.example' not in html
+    parsed = fromstring(f'<message>{card.args[1]}</message>')
+    assert [tag.tag for tag in parsed] == ['b', 'blockquote', 'b', 'b']
+    assert parsed[0].text == 'Отпуск <b>сотрудника</b>'
+    assert 'Мария <HR>' in parsed[0].tail
+    assert parsed[1].text.startswith('Запрос </blockquote> & 26 дек 2026.')
+    assert parsed[1].text.endswith('…') and len(parsed[1].text) <= 400
+    assert parsed[2].tail.strip() == 'Уточнить <замену>'
+    assert parsed[3].tail.strip() == 'Спасибо & <ответ>.'
+    rows = card.kwargs['reply_markup'].inline_keyboard
+    assert [[button.text for button in row] for row in rows] == [
+        ['📨 Отправить этот ответ'], ['✅ Утвердить', '❌ Отклонить'], ['👉 Поручить', '✏️ Поправить'],
+    ]
+    assert rows[0][0].callback_data.startswith('s:reply:')
+    assert rows[0][0].callback_data.endswith(f':{_scope(service)}')
+    assert [button.callback_data for row in rows[1:] for button in row] == [
+        f'm:{action}:9:{_scope(service)}' for action in ('approve', 'reject', 'delegate', 'edit')
+    ]
+
+
+def test_telegram_commands_format_protocol_metrics_profile_and_start(settings):
+    service = Service(settings, 'p01', clock=lambda: MORNING)
+    service.profile = replace(service.profile, name='Иван <Петров>', goals=('Сверить A & B',))
+    draft = service.stage_protocol('formatting', PROTOCOL + 'Подробности 😀 ' * 400,
+                                   MORNING - timedelta(seconds=3), RECIPIENTS)
+    bot = AsyncMock()
+    ui = TelegramUI(settings, AsyncMock(), ())
+    ui.service = AsyncMock(return_value=service)
+    update = SimpleNamespace(effective_chat=SimpleNamespace(id=123), effective_message=SimpleNamespace())
+    context = SimpleNamespace(bot=bot)
+
+    async def send(command):
+        update.effective_message.text = command
+        bot.reset_mock()
+        await ui.command(update, context)
+        return bot.send_message.await_args_list[:]
+
+    async def scenario():
+        calls = await send('/protocol')
+        assert len(calls) > 1
+        assert '📝 <b>Протокол на утверждение</b>' in calls[0].args[1]
+        assert '<b>Поручения</b>' in calls[0].args[1]
+        assert '• Анна Волкова: Проверить прогноз; срок: 9 дек 2026' in calls[0].args[1]
+        assert not any(call.kwargs.get('reply_markup') for call in calls[:-1])
+        buttons, = calls[-1].kwargs['reply_markup'].inline_keyboard
+        assert [button.callback_data for button in buttons] == [
+            f'p:{action}:{draft.id}:{draft.revision}:{_scope(service)}' for action in ('approve', 'edit')
+        ]
+
+        metrics = await send('/metrics')
+        assert '📊 <b>Неделя с 7 декабря</b>' in metrics[0].args[1]
+        assert 'От встречи до черновика · 3 с' in metrics[0].args[1]
+        profile = await send('/profile')
+        assert '👤 <b>Ваш профиль</b>' in profile[0].args[1]
+        assert 'Иван &lt;Петров&gt;' in profile[0].args[1] and 'Сверить A &amp; B' in profile[0].args[1]
+        start = await send('/start')
+        assert '👋 <b>Ваш помощник</b>' in start[0].args[1]
+        assert '<b>План на' in start[1].args[1]
+
+        for call in (*calls, *metrics, *profile, *start):
+            html = call.args[1]
+            assert call.kwargs['parse_mode'] == ParseMode.HTML
+            assert not re.search(r'\b\d{4}-\d\d-\d\d\b', html)
+            parsed = fromstring(f'<message>{html}</message>')
+            assert {tag.tag for tag in parsed.iter()} <= {'message', 'b', 'i', 'code'}
+            assert len(''.join(parsed.itertext()).encode('utf-16-le')) // 2 <= 4096
+
+    run_async(scenario())
 
 
 def test_telegram_credentials_only_from_dotenv(settings, monkeypatch):

@@ -50,10 +50,9 @@ def deepgram_segments(event: dict) -> list[Segment]:
 
 
 class Deepgram:
-    def __init__(self, *, on_speech: Callable[[str], None], keyterms: list[str]) -> None:
-        api_key = os.environ.get('DEEPGRAM_API_KEY')
-        if not api_key:
-            raise ValueError('Задайте DEEPGRAM_API_KEY')
+    def __init__(self, *, on_speech: Callable[[str], None], keyterms: list[str],
+                 on_final: Callable[[Segment], None] | None = None, api_key: str | None = None) -> None:
+        api_key = api_key or os.environ.get('DEEPGRAM_API_KEY')
         options = {
             'model': 'nova-3', 'language': 'ru', 'diarize_model': 'v1',
             'encoding': 'linear16', 'sample_rate': SAMPLE_RATE, 'channels': 1,
@@ -64,27 +63,34 @@ class Deepgram:
             f'wss://api.deepgram.com/v1/listen?{urlencode(options, doseq=True)}',
             additional_headers={'Authorization': f'Token {api_key}'},
             open_timeout=10, close_timeout=2,
-        )
+        ) if api_key else None
         self.on_speech = on_speech
+        self.on_final = on_final
         self.segments: list[Segment] = []
         self.queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=80)
-        self.error: str | None = None
+        self.error: str | None = None if api_key else 'Не указан ключ Deepgram'
         self.closing = False
         self.finished = False
         self.audio_bytes = 0
+        self.record: Callable[[bytes], None] | None = None
 
     def feed(self, data: str) -> None:
-        if self.closing or self.error:
+        if self.closing:
             return
         try:
             packet = base64.b64decode(data, validate=True)
             if len(packet) != 4096:
                 raise ValueError('Неверный размер PCM-пакета')
-            self.queue.put_nowait(packet)
+            if self.record is not None:
+                self.record(packet)
+            if not self.error:
+                self.queue.put_nowait(packet)
         except (ValueError, binascii.Error, asyncio.QueueFull):
             self.error = 'Поток PCM из Chromium повреждён или переполнен'
 
     async def __aenter__(self) -> Deepgram:
+        if self.connection is None:
+            raise RuntimeError(self.error)
         self.socket = await self.connection.__aenter__()
         self.sender = asyncio.create_task(self._send())
         self.receiver = asyncio.create_task(self._receive())
@@ -128,6 +134,9 @@ class Deepgram:
                     self.on_speech(' '.join(segment.text for segment in segments))
                 if event.get('is_final'):
                     self.segments.extend(segments)
+                    if self.on_final is not None and not self.closing:
+                        for segment in segments:
+                            self.on_final(segment)
             if not self.closing:
                 self.error = 'Deepgram закрыл поток во время встречи'
         except ConnectionClosed as exc:

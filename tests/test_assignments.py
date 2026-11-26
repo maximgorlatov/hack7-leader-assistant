@@ -76,8 +76,8 @@ def test_semantic_recurrence_dedup_and_profile_isolation(tmp_path):
         plan = build_plan(DAY, profile, DATASET / 'calendar.ics', DATASET / 'tasks.csv', [],
                           assignments=registry.assignments(DAY))
         assert plan.recurring == (first_task,)
-        assert 'Повторно всплывающие задачи' in render_telegram_html(plan)[0]
-        assert 'Встреч: 2' in render_telegram_html(plan)[0]
+        assert '🔁 Повторно всплывают' in render_telegram_html(plan)[0]
+        assert '2 встречи · до 15 дек' in render_telegram_html(plan)[0]
     with Registry(database, replace(profile, id='other'), vectors) as other_registry:
         assert not other_registry.assignments()
         with pytest.raises(ValueError, match='отсутствующее'):

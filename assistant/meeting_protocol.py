@@ -6,7 +6,7 @@ import os
 import tempfile
 import time
 from dataclasses import asdict, dataclass
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -34,8 +34,11 @@ def _schema() -> dict:
         sections[key] = {'type': 'array', 'items': {
             'type': 'object', 'properties': props, 'required': list(props),
         }}
-    return {'type': 'object', 'properties': {'summary': _TEXT, **sections},
-            'required': ['summary', *_SECTIONS]}
+    event = {'title': _TEXT, 'start': _TEXT, 'end': _TEXT, 'sources': _SOURCES}
+    properties = {'summary': _TEXT, **sections, 'followups': {'type': 'array', 'items': {
+        'type': 'object', 'properties': event, 'required': list(event),
+    }}}
+    return {'type': 'object', 'properties': properties, 'required': list(properties)}
 
 
 @dataclass(frozen=True)
@@ -43,13 +46,20 @@ class Meeting:
     profile_id: str
     title: str
     day: str
+    recipients: tuple[str, ...] = ()
+    demo: bool = False
 
-    def save_transcript(self, root: Path, segments: list[Segment], *, error: str | None) -> Path:
-        root.mkdir(parents=True, exist_ok=True)
+    def recording_folder(self, root: Path) -> Path:
         folder = root / uuid4().hex
-        folder.mkdir(mode=0o700)
+        folder.mkdir(mode=0o700, parents=True)
+        return folder
+
+    def save_transcript(self, root: Path, segments: list[Segment], *, error: str | None,
+                        folder: Path | None = None, ended_at: datetime | None = None) -> Path:
+        folder = folder or self.recording_folder(root)
         data = {
             'meeting': asdict(self), 'error': error,
+            'ended_at': (ended_at or datetime.now(UTC)).isoformat(),
             'segments': [{'id': index, **asdict(segment)}
                          for index, segment in enumerate(segments, 1)],
         }
@@ -85,6 +95,8 @@ def draft_protocol(transcript: dict) -> dict:
             'иначе запиши null. Для неясного срока запиши null или точную фразу из расшифровки. '
             'Явные даты пиши ГГГГ-ММ-ДД, при наличии добавь время и часовой пояс. '
             'Относительные даты разрешай от даты встречи по Москве. '
+            'В followups внеси только согласованные будущие встречи с явными временем начала и конца. '
+            'Запиши время в ISO 8601 с часовым поясом. '
             'Не добавляй поручение из вопроса о статусе без нового соглашения.'
         )}]},
         'contents': [{'parts': [{'text': json.dumps(transcript, ensure_ascii=False)}]}],
@@ -114,6 +126,15 @@ def render_protocol(transcript: dict, draft: dict) -> str:
     meeting = transcript['meeting']
     day = date.fromisoformat(meeting['day'])
     sources = {segment['id'] for segment in transcript['segments']}
+
+    def references(item: dict) -> str:
+        evidence = item['sources']
+        if not isinstance(evidence, list) or not evidence or any(
+            type(value) is not int or value not in sources for value in evidence
+        ):
+            raise ValueError('Ссылка на отсутствующий фрагмент расшифровки')
+        return ', '.join(f's{value}' for value in dict.fromkeys(evidence))
+
     lines = [f"# {_line(meeting['title'])}", f'Дата: {day}', '', '## Краткое резюме',
              _line(draft['summary'])]
     for key, heading in _SECTIONS.items():
@@ -124,19 +145,21 @@ def render_protocol(transcript: dict, draft: dict) -> str:
         if not items:
             lines.append('—')
         for item in items:
-            evidence = item['sources']
-            if not isinstance(evidence, list) or not evidence or any(
-                type(value) is not int or value not in sources for value in evidence
-            ):
-                raise ValueError('Ссылка на отсутствующий фрагмент расшифровки')
-            reference = ', '.join(f's{value}' for value in dict.fromkeys(evidence))
-            text = f"{_line(item['text'])} ⟨{reference}⟩"
+            text = f"{_line(item['text'])} ⟨{references(item)}⟩"
             if key == 'tasks':
                 owner = _line(item['owner']) if item['owner'] else 'не указан'
                 due = _line(item['due']) if item['due'] else 'не указан'
                 lines.append(f'- [ ] {text}; Исполнитель: {owner}; Срок: {due}')
             else:
                 lines.append(f'- {text}')
+    if events := draft.get('followups'):
+        lines.extend(('', '## Следующие встречи'))
+        for event in events:
+            references(event)
+            start, end = (datetime.fromisoformat(event[key]) for key in ('start', 'end'))
+            if start.tzinfo is None or end.tzinfo is None or start >= end or start.date() < day:
+                raise ValueError('У встречи должны быть корректные начало и конец с часовым поясом.')
+            lines.append(f'Встреча: {start.isoformat()} | {end.isoformat()} | {_line(event["title"])}')
     return '\n'.join(lines) + '\n'
 
 
@@ -172,6 +195,9 @@ def finalize(folder: Path, *, ended_at: float | None = None) -> Path:
                 'profile_id': meeting['profile_id'],
                 'meeting_title': meeting['title'],
                 'date': meeting['day'],
+                'ended_at': transcript.get('ended_at', datetime.now(UTC).isoformat()),
+                'recipients': meeting.get('recipients', []),
+                'demo': meeting.get('demo', False),
                 'protocol': text,
             }))
         return destination

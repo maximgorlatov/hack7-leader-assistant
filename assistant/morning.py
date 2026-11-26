@@ -4,13 +4,13 @@ import argparse
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
-from html import escape
+from html import escape, unescape
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .corrections import Corrections
 from .embeddings import HashEmbeddings
-from .mail_groups import copies_label, mail_key
+from .mail_groups import mail_key
 from .models import DATASET, DEFAULT_PROFILE, Action, Email, Organization, category_key, read_inbox
 from .profile import Profile, load_profile
 from .proactive import Commitment, MeetingReminder, commitments, meeting_reminders
@@ -18,6 +18,14 @@ from .protocols import Protocol, read_protocols
 from .registry import Assignment, Registry
 from .tasks import TaskRecord, overdue_by_date, owned_open, read_tasks
 from .triage import Decision, Triage, add_mode_arguments, mode_and_provider
+
+WEEKDAYS = ('понедельник', 'вторник', 'среду', 'четверг', 'пятницу', 'субботу', 'воскресенье')
+MONTHS = ('января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа',
+          'сентября', 'октября', 'ноября', 'декабря')
+SHORT_MONTHS = ('янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек')
+DISPLAY_DATE = re.compile(r'(?<!\w)(?:\d{4}-\d{2}-\d{2}(?:T(?=\d{2}:\d{2})|(?!\w))|\d{2}\.\d{2}\.\d{4}(?!\w))')
+COMMITMENTS_TITLE = '📌 Обещания и поручения из протоколов'
+MEETING_REMINDERS_TITLE = '🔔 Что уточнить перед встречами'
 
 
 @dataclass(frozen=True)
@@ -198,71 +206,169 @@ def build_plan(today: date, profile: Profile, calendar: str | Path | None, tasks
                        meeting_reminders(today, tuple(day_events), snapshot, assignments, organization))
 
 
-def render_telegram_html(plan: MorningPlan) -> tuple[str, ...]:
-    """Возвращает сообщения в формате Telegram HTML, по 4096 символов видимого текста."""
+def day_label(day: date, *, full: bool = False) -> str:
+    months = MONTHS if full else SHORT_MONTHS
+    return f'{day.day} {months[day.month - 1]}'
+
+
+def humanize_dates(value: str) -> str:
+    def replace_date(match: re.Match) -> str:
+        token = match[0]
+        try:
+            day = datetime.strptime(token, '%d.%m.%Y').date() if '.' in token else date.fromisoformat(token[:10])
+        except ValueError:
+            return token
+        return f'{day_label(day)} {day.year}' + (' в ' if token.endswith('T') else '')
+
+    return DISPLAY_DATE.sub(replace_date, value)
+
+
+def compact_text(value: str, limit: int) -> str:
+    value = ' '.join(humanize_dates(value).split())
+    if len(value) <= limit:
+        return value
+    prefix = value[:limit - 1]
+    # Keep short words intact, but still cap long tokens such as URLs.
+    before_space = prefix.rpartition(' ')[0]
+    if not value[len(prefix)].isspace() and len(before_space) >= limit * .75:
+        prefix = before_space
+    return prefix.rstrip() + '…'
+
+
+def telegram_visible_text(value: str) -> str:
+    return unescape(re.sub(r'</?(?:b|i|code|blockquote)>', '', value))
+
+
+def telegram_html_pages(lines: list[str]) -> tuple[str, ...]:
+    """Pack balanced HTML lines into messages within Telegram's text limit."""
     current = []
     messages = []
     length = 0
-
-    def append(value: str, *, bold: bool = False) -> None:
-        nonlocal length
-        value = ' '.join(value.split())
-        if len(value) > 1000:
-            value = value[:999] + '…'
-        size = len(value.encode('utf-16-le')) // 2
-        if current and length + size > 4096:
+    for line in lines:
+        size = len(telegram_visible_text(line).encode('utf-16-le')) // 2
+        if current and length + 1 + size > 4096:
             messages.append('\n'.join(current))
             current.clear()
             length = 0
-        encoded = escape(value, quote=False)
-        current.append(f'<b>{encoded}</b>' if bold else encoded)
-        length += size + 1
+        length += bool(current) + size
+        current.append(line)
+    if current:
+        messages.append('\n'.join(current))
+    return tuple(messages)
+
+
+def _quantity(count: int, forms: tuple[str, str, str]) -> str:
+    last = count % 10
+    if 11 <= count % 100 <= 14:
+        form = forms[2]
+    elif last == 1:
+        form = forms[0]
+    elif 2 <= last <= 4:
+        form = forms[1]
+    else:
+        form = forms[2]
+    return f'{count} {form}'
+
+
+def render_plan_summary(plan: MorningPlan) -> str:
+    counts = []
+    if plan.meetings:
+        counts.append(_quantity(len(plan.meetings), ('встреча', 'встречи', 'встреч')))
+    if plan.approvals:
+        counts.append(_quantity(len(plan.approvals), ('решение', 'решения', 'решений')))
+    if plan.overdue:
+        counts.append(f'{len(plan.overdue)} просрочено')
+    if not counts:
+        if plan.protected:
+            counts.append('Есть фокус-время')
+        if plan.leader_tasks:
+            counts.append(_quantity(len(plan.leader_tasks), ('ваша задача', 'ваши задачи', 'ваших задач')))
+        if plan.recurring:
+            counts.append(_quantity(len(plan.recurring), ('повторная задача', 'повторные задачи', 'повторных задач')))
+        if plan.commitments:
+            counts.append('Есть сроки по протоколам')
+        if plan.meeting_reminders:
+            counts.append('Есть вопросы к встречам')
+    title = f'☀️ <b>План на {WEEKDAYS[plan.today.weekday()]}, {day_label(plan.today, full=True)}</b>'
+    return title + '\n' + (' · '.join(counts) or 'На сегодня всё спокойно.')
+
+
+def render_telegram_html(plan: MorningPlan) -> tuple[str, ...]:
+    lines = render_plan_summary(plan).splitlines()
+
+    def display(value: str, limit: int = 180) -> str:
+        return escape(compact_text(value, limit), quote=False)
 
     def event_line(event: Event) -> str:
         if event.all_day:
-            return f'Весь день — {event.title}'
+            return f'<i>Весь день</i> — {display(event.title)}'
         start = max(event.start, datetime.combine(plan.today, time.min, event.start.tzinfo))
         next_day = datetime.combine(plan.today + timedelta(days=1), time.min, event.end.tzinfo)
         end = '24:00' if event.end >= next_day else event.end.strftime('%H:%M')
         interval = start.strftime('%H:%M')
         if event.start != event.end:
             interval += f'–{end}'
-        return f'{interval} — {event.title}'
+        return f'<code>{interval}</code> — {display(event.title)}'
 
-    def group(title: str, lines: list[str]) -> None:
-        append('')
-        append(title, bold=True)
-        for line in lines or ['Нет.']:
-            append(line)
+    def due_label(due: date) -> str:
+        day = day_label(due)
+        if due.year != plan.today.year:
+            day += f' {due.year}'
+        late = (plan.today - due).days
+        return f'{day}, просрочено на {late} дн' if late > 0 else f'до {day}'
 
-    append(f'План на {plan.today:%d.%m.%Y} · {plan.leader}', bold=True)
-    group('Встречи', [event_line(event) for event in plan.meetings])
-    group('Защищённые блоки', [event_line(event) for event in plan.protected] + [
-        f'Конфликт: «{block.title}» пересекается с «{event.title}».' for block, event in plan.conflicts
+    def approval_line(email: Email) -> str:
+        subject = display(email.subject, 66) or 'Без темы'
+        sender = display(email.from_name, 48) or 'Отправитель не указан'
+        body = re.sub(r'^(?:Коллеги|Здравствуйте|Добрый день),\s*', '', email.body.lstrip(), flags=re.I)
+        preview = display(body, 72)
+        details = f', {preview}' if preview else ''
+        count = plan.approval_counts.get(email.id, 1)
+        copies = f' ·×{count}' if count > 1 else ''
+        return f'<b>{subject}</b> — {sender}{details}{copies}'
+
+    def group(title: str, items: list[str], *, subtitle: str = '') -> None:
+        if items:
+            lines.extend(('', f'<b>{title}</b>'))
+            if subtitle:
+                lines.append(f'<i>{subtitle}</i>')
+            lines.extend(items)
+
+    group('📅 Встречи', [event_line(event) for event in plan.meetings])
+    group('🛡 Фокус-время', [event_line(event) for event in plan.protected] + [
+        f'⚠️ «{display(block.title)}» пересекается с «{display(event.title)}»'
+        for block, event in plan.conflicts
     ])
-    group('Ждут вашего решения', [
-        f'{email.id} · {email.subject}{copies_label(plan.approval_counts.get(email.id, 1))} — {decision.reason}'
-        for email, decision in plan.approvals
-    ])
-    group('Ваши открытые задачи', [
-        f'{task.due or "без срока"} · {task.title}' for task in plan.leader_tasks
-    ])
-    group('Повторно всплывающие задачи', [
-        f'Встреч: {task.meeting_count} · {task.title} · {task.owner or "исполнитель не указан"} · '
-        f'срок {task.deadline[0] or task.deadline[1] or "не указан"}'
-        for task in plan.recurring
+    group('✋ Нужно ваше решение', [approval_line(email) for email, _ in plan.approvals],
+          subtitle='Эти письма требуют вашего подтверждения.')
+    group('✅ Ваши задачи', [
+        f'{display(task.title)} · {due_label(task.due) if task.due else "без срока"}' for task in plan.leader_tasks
     ])
     owned = {(task.title, task.owner, task.due) for task in plan.leader_tasks}
-    group('Просроченные задачи', [
-        f'{task.due:%d.%m} — {task.title} · {task.owner}' for task in plan.overdue
+    group('⚠️ Просрочено у команды', [
+        f'{display(task.title)} — {display(task.owner, 80)} · {due_label(task.due)}' for task in plan.overdue
         if (task.title, task.owner, task.due) not in owned
     ])
-    if plan.commitments:
-        group('Ваши обещания по протоколам', [commitment.line() for commitment in plan.commitments])
-    if plan.meeting_reminders:
-        group('Что уточнить перед встречами', [reminder.line() for reminder in plan.meeting_reminders])
-    messages.append('\n'.join(current))
-    return tuple(messages)
+    recurring = []
+    for task in plan.recurring:
+        due, note = task.deadline
+        owner = f' — {display(task.owner, 80)}' if task.owner else ''
+        deadline = due_label(due) if due else display(note or 'без срока', 80)
+        meetings = _quantity(task.meeting_count, ('встреча', 'встречи', 'встреч'))
+        recurring.append(f'{display(task.title)}{owner} · {meetings} · {deadline}')
+    group('🔁 Повторно всплывают', recurring)
+    group(COMMITMENTS_TITLE, [
+        f'{"Вы обещали" if item.promised else "За вами закреплено"} <b>«{display(item.title)}»</b>'
+        f' · {due_label(item.due)} · {display(item.source.meeting, 100)}'
+        for item in plan.commitments
+    ])
+    group(MEETING_REMINDERS_TITLE, [
+        f'<code>{item.event.start:%H:%M}</code> — <b>{display(item.event.title)}</b>\n'
+        f'{display(item.task_title)} — {display(item.owner, 80)} · {due_label(item.due)}\n'
+        f'<i>{display(item.basis)}</i>'
+        for item in plan.meeting_reminders
+    ])
+    return telegram_html_pages(lines)
 
 
 def main() -> int:

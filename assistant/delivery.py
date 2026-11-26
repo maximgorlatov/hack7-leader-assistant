@@ -3,11 +3,15 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import smtplib
 import sqlite3
+import ssl
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from email import policy
 from email.message import EmailMessage
-from email.utils import format_datetime
+from email.parser import BytesParser
+from email.utils import format_datetime, getaddresses
 from pathlib import Path
 
 from .profile_store import atomic_write
@@ -23,8 +27,68 @@ CREATE TABLE IF NOT EXISTS artifacts (
     content BLOB NOT NULL
 );
 CREATE TABLE IF NOT EXISTS retired_mail_artifacts (key TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS smtp_deliveries (
+    artifact TEXT NOT NULL, address TEXT NOT NULL, PRIMARY KEY (artifact, address)
+);
 '''
 ADDRESS = re.compile(r'[^\s@<>;,]+@[^\s@<>;,]+\.[^\s@<>;,]+')
+
+
+@dataclass(frozen=True)
+class MailTransport:
+    host: str
+    port: int
+    sender: str
+    username: str
+    password: str
+    recipients: dict[str, str]
+
+    @classmethod
+    def from_config(cls, config: dict) -> MailTransport | None:
+        if not (host := config.get('ASSISTANT_SMTP_HOST')):
+            return None
+        sender = config.get('ASSISTANT_SMTP_FROM') or ''
+        port = int(config.get('ASSISTANT_SMTP_PORT') or '465')
+        recipients = json.loads(config.get('ASSISTANT_SMTP_RECIPIENTS') or '{}')
+        if not ADDRESS.fullmatch(sender) or not isinstance(recipients, dict) or not recipients:
+            raise ValueError('Для SMTP укажите отправителя и адреса тестовых получателей.')
+        if any(not isinstance(target, str) or not ADDRESS.fullmatch(source) or not ADDRESS.fullmatch(target)
+               for source, target in recipients.items()):
+            raise ValueError('ASSISTANT_SMTP_RECIPIENTS должен сопоставлять email с email.')
+        username, password = (config.get(key) or '' for key in ('ASSISTANT_SMTP_USER', 'ASSISTANT_SMTP_PASSWORD'))
+        if not 0 < port < 65536 or bool(username) != bool(password):
+            raise ValueError('Проверьте порт, пользователя и пароль SMTP.')
+        return cls(host, port, sender, username, password,
+                   {source.casefold(): target for source, target in recipients.items()})
+
+    def flush(self, db: sqlite3.Connection) -> None:
+        queue = []
+        sent = set(map(tuple, db.execute('SELECT artifact, address FROM smtp_deliveries')))
+        for row in db.execute("SELECT key, recipient, content FROM artifacts WHERE folder='outbox' ORDER BY rowid"):
+            addresses = tuple(dict.fromkeys(self.recipients[address.casefold()]
+                                            for _, address in getaddresses([row['recipient']])
+                                            if address.casefold() in self.recipients))
+            for address in addresses:
+                if (row['key'], address) not in sent:
+                    queue.append((row['key'], address, row['content']))
+        if not queue:
+            return
+        context = ssl.create_default_context()
+        options = {'host': self.host, 'port': self.port, 'timeout': 10}
+        client = (smtplib.SMTP_SSL(**options, context=context) if self.port == 465 else smtplib.SMTP(**options))
+        with client:
+            if self.port != 465:
+                client.starttls(context=context)
+            if self.username:
+                client.login(self.username, self.password)
+            parser = BytesParser(policy=policy.SMTP)
+            for key, address, content in queue:
+                message = parser.parsebytes(content)
+                message.replace_header('From', self.sender)
+                message.replace_header('To', address)
+                client.send_message(message, from_addr=self.sender, to_addrs=[address])
+                with db:
+                    db.execute('INSERT OR IGNORE INTO smtp_deliveries VALUES (?, ?)', (key, address))
 
 
 def queue_mail(db: sqlite3.Connection, key: str, kind: str, recipients: tuple[str, ...],

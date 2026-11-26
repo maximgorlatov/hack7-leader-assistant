@@ -77,6 +77,9 @@ class Profile:
     always_ask: tuple[str, ...] = ()
     time_assumptions: TimeAssumptions = TimeAssumptions()
     operations_assignee: str | None = None
+    autonomy_threshold: int = 10
+    meeting_promises: tuple[str, ...] = ()
+    telegram_users: tuple[int, ...] = ()
 
 
 def _nonnegative_int(value: object, field: str, maximum: int) -> int:
@@ -218,6 +221,16 @@ def profile_from_data(data: dict) -> Profile:
     if not isinstance(estimates, dict):
         raise ValueError('time_assumptions: ожидается словарь допущений')
     defaults = TimeAssumptions()
+    autonomy_threshold = _nonnegative_int(data.get('autonomy_threshold', 10),
+                                          'autonomy_threshold', (2**63 - 1))
+    if not autonomy_threshold:
+        raise ValueError('autonomy_threshold: порог должен быть не меньше 1')
+    meeting_promises = _strings(authority.get('meeting_promises', []), 'authority.meeting_promises')
+    if set(meeting_promises) - {'remind_internal'}:
+        raise ValueError('authority.meeting_promises: доступно remind_internal')
+    telegram_users = data.get('telegram_users', [])
+    if not isinstance(telegram_users, list) or any(type(user) is not int or user <= 0 for user in telegram_users):
+        raise ValueError('telegram_users: укажите список положительных Telegram user_id.')
     return Profile(
         id=_required(data, 'id'),
         name=_required(data, 'name'),
@@ -241,6 +254,9 @@ def profile_from_data(data: dict) -> Profile:
         expense_limit_rub=_nonnegative_int(authority.get('expense_limit_rub', 0),
                                            'authority.expense_limit_rub', (2**63 - 1) // 100),
         reminder_days=_nonnegative_int(data.get('reminder_days', 2), 'reminder_days', date.max.toordinal()),
+        autonomy_threshold=autonomy_threshold,
+        meeting_promises=meeting_promises,
+        telegram_users=tuple(dict.fromkeys(telegram_users)),
         vip_senders=_strings(data.get('vip_senders', []), 'vip_senders'),
         always_ask=_strings(data.get('always_ask', []), 'always_ask'),
         time_assumptions=TimeAssumptions(**{
