@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export ASSISTANT_LONG_TIMEOUTS=1
 set -u
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")" || exit 1

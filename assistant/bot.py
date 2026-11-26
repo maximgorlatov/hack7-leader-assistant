@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import hashlib
 import logging
 import re
@@ -775,9 +776,11 @@ def build_application(settings: Settings, transcribe: Transcribe | None = None) 
             with suppress(TelegramError, OSError):
                 await _text(context.bot, location[0], 'Действие прервалось. Повторите попытку.')
 
-    app = (Application.builder().token(token)
-           .request(HTTPXRequest(connect_timeout=20, read_timeout=40, write_timeout=40, pool_timeout=30))
-           .get_updates_request(HTTPXRequest(connect_timeout=20, read_timeout=60, write_timeout=40, pool_timeout=30)).defaults(Defaults(parse_mode=ParseMode.HTML))
+    builder = Application.builder().token(token)
+    if os.environ.get('ASSISTANT_LONG_TIMEOUTS') == '1':
+        builder = (builder.request(HTTPXRequest(connect_timeout=20, read_timeout=40, write_timeout=40, pool_timeout=30))
+                   .get_updates_request(HTTPXRequest(connect_timeout=20, read_timeout=60, write_timeout=40, pool_timeout=30)))
+    app = (builder.defaults(Defaults(parse_mode=ParseMode.HTML))
            .post_init(start).post_stop(stop).post_shutdown(stop).build())
     app.add_handler(CommandHandler(['start', 'plan', 'metrics', 'protocol', 'profile', 'ask', 'reset'], ui.command))
     app.add_handler(CallbackQueryHandler(
