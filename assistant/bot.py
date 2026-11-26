@@ -24,10 +24,11 @@ from .authority import format_rub
 from .autonomy import MailDecision
 from .chat import ChatReply, answer_question
 from .delivery import ADDRESS, MailTransport
+from .followup import FollowupNotice
 from .mail_groups import copies_label
 from .models import Email, category_key, normalize
 from .morning import (
-    COMMITMENTS_TITLE, compact_text, day_label, humanize_dates, render_plan_summary, render_telegram_html,
+    COMMITMENTS_TITLE, MorningPlan, compact_text, day_label, humanize_dates, render_plan_summary, render_telegram_html,
     telegram_html_pages, telegram_visible_text,
 )
 from .proactive import reply_draft, reply_key
@@ -210,8 +211,9 @@ async def _send_chat_offers(bot: Bot, chat: Target, service: Service, reply: Cha
 
 
 async def send_plan(bot: Bot, chat: Target, service: Service, *, expanded_day: date | None = None,
-                    workspace: Workspace | None = None, cards: bool = True) -> None:
-    plan, ids = await asyncio.to_thread(service.plan, expanded_day)
+                    workspace: Workspace | None = None, cards: bool = True, interactive: bool = True,
+                    prepared: tuple[MorningPlan, dict[str, int]] | None = None) -> None:
+    plan, ids = prepared if prepared is not None else await asyncio.to_thread(service.plan, expanded_day)
     parts = render_telegram_html(plan)
     scope = _scope(service)
     if workspace is not None:
@@ -234,7 +236,7 @@ async def send_plan(bot: Bot, chat: Target, service: Service, *, expanded_day: d
             buttons = InlineKeyboardMarkup([[_button('Показать всё', f'd:expand:{plan.today.isoformat()}:{scope}')]])
             await _send(bot, chat, render_plan_summary(plan), parse_mode=ParseMode.HTML, reply_markup=buttons)
             return
-    reminders = _plan_reminders(plan, scope)
+    reminders = _plan_reminders(plan, scope) if interactive else None
     for index, part in enumerate(parts):
         markup = reminders if index == len(parts) - 1 else None
         await _send(bot, chat, part, parse_mode=ParseMode.HTML, reply_markup=markup)
@@ -255,7 +257,8 @@ def _plan_reminders(plan, scope: str):
 
 
 async def send_mail_card(bot: Bot, chat: Target, service: Service, mail: Email,
-                         decision: Decision, item: int, count: int, proposal: MailDecision | None) -> None:
+                         decision: Decision, item: int, count: int, proposal: MailDecision | None, *,
+                         status: str = '', review_required: bool | None = None) -> None:
     key = f'{item}:{_scope(service)}'
     buttons = [
         [_button('✅ Утвердить', f'm:approve:{key}'), _button('❌ Отклонить', f'm:reject:{key}')],
@@ -269,7 +272,20 @@ async def send_mail_card(bot: Bot, chat: Target, service: Service, mail: Email,
         person = service.organization().resolve(proposal.key.assignee)
         name = escape(person.name if person else proposal.key.assignee, quote=False)
         card = card.replace('✉️ Предлагаемый ответ', f'👉 Поручение · {name}')
-    await _send(bot, chat, card, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(buttons))
+    if status:
+        card = f'{card}\n\n<b>{escape(status, quote=False)}</b>'
+    elif proposal:
+        if review_required is None:
+            review_required = await asyncio.to_thread(service.mail_needs_review, proposal)
+        if review_required:
+            card = f'✋ <b>Контрольный вопрос после правки</b>\nПодтвердите обновлённый текст.\n\n{card}'
+    await _send(bot, chat, card, parse_mode=ParseMode.HTML,
+                reply_markup=None if status else InlineKeyboardMarkup(buttons))
+
+
+async def send_mail_summary(bot: Bot, chat: Target, mail: Email, decision: Decision, count: int) -> None:
+    await _text(bot, chat, f'{mail.subject}{copies_label(count)}\n{mail.from_name}\n'
+                           f'{mail.body}\n\n{decision.action.value.replace("_", " ").capitalize()} · {decision.reason}')
 
 
 _PROTOCOL_HEADING = re.compile(r'^#{1,6}\s+(.+)$')
@@ -302,17 +318,35 @@ def _protocol_lines(body: str) -> list[str]:
     return lines
 
 
-async def send_draft(bot: Bot, chat: Target, service: Service, draft: Draft) -> None:
+async def send_draft(bot: Bot, chat: Target, service: Service, draft: Draft, *, recipients: str = '') -> None:
     key = f'{draft.id}:{draft.revision}:{_scope(service)}'
     title = '📝 <b>Протокол на утверждение</b>'
     row = [_button('✅ Утвердить', f'p:approve:{key}'), _button('✏️ Поправить', f'p:edit:{key}')]
+    if draft.status == 'approved':
+        title = '✅ <b>Протокол утверждён</b>'
+        if recipients:
+            title += f'\nРассылка в демо-Outlook · {escape(recipients, quote=False)}'
+        row = []
     if draft.status == 'approving':
         title = '📝 <b>Протокол утверждён</b>\n<i>Нужно повторить отправку.</i>'
         row = [_button('🔁 Повторить отправку', f'p:approve:{key}')]
     pages = telegram_html_pages([*title.splitlines(), '', *_protocol_lines(draft.body)])
     for index, part in enumerate(pages):
         await _send(bot, chat, part, parse_mode=ParseMode.HTML,
-                    reply_markup=InlineKeyboardMarkup([row]) if index == len(pages) - 1 else None)
+                    reply_markup=InlineKeyboardMarkup([row]) if row and index == len(pages) - 1 else None)
+
+
+async def send_welcome(bot: Bot, chat: Target, *, examples: tuple[str, ...] = ()) -> None:
+    text = ('👋 <b>Ваш помощник</b>\n'
+            'Задайте вопрос текстом, голосом или через /ask.\n\n'
+            '☀️ /plan — план на сегодня\n'
+            '📝 /protocol — протоколы на утверждение\n'
+            '📊 /metrics — итоги недели\n'
+            '👤 /profile — ваш профиль\n'
+            '/reset — начать диалог заново')
+    if examples:
+        text += '\n\n' + '\n'.join(f'• {escape(question, quote=False)}' for question in examples)
+    await _send(bot, chat, text, parse_mode=ParseMode.HTML)
 
 
 def metrics_text(metrics: dict, *, telegram: bool = False) -> str:
@@ -414,15 +448,7 @@ class TelegramUI:
         name, *arguments = update.effective_message.text.split(maxsplit=1)
         command = name.split('@')[0].lower()
         if command == '/start':
-            await _send(context.bot, chat,
-                        '👋 <b>Ваш помощник</b>\n'
-                        'Задайте вопрос текстом, голосом или через /ask.\n\n'
-                        '☀️ /plan — план на сегодня\n'
-                        '📝 /protocol — протоколы на утверждение\n'
-                        '📊 /metrics — итоги недели\n'
-                        '👤 /profile — ваш профиль\n'
-                        '/reset — начать диалог заново',
-                        parse_mode=ParseMode.HTML)
+            await send_welcome(context.bot, chat)
             await send_plan(context.bot, chat, service, workspace=workspace)
         elif command == '/plan':
             await send_plan(context.bot, chat, service, workspace=workspace)
@@ -515,6 +541,18 @@ class TelegramUI:
                     await query.edit_message_reply_markup(reply_markup=None)
                 await _text(context.bot, chat, result)
                 return
+            if kind == 'o':
+                if operation == 'move':
+                    await self._prompt(update, context.bot, chat, context,
+                                       ('overdue', key, update.effective_message.message_id, scope),
+                                       'Введите новый срок в формате ГГГГ-ММ-ДД.')
+                else:
+                    result = await asyncio.to_thread(service.act_on_overdue, key, operation)
+                    if operation == 'take':
+                        with suppress(TelegramError):
+                            await query.edit_message_reply_markup(reply_markup=None)
+                    await _text(context.bot, chat, result)
+                return
             if kind == 'd':
                 workspace = self.group_workspace(update)
                 await send_plan(context.bot, chat, service, expanded_day=date.fromisoformat(key), workspace=workspace)
@@ -588,6 +626,12 @@ class TelegramUI:
                 else:
                     rule = await asyncio.to_thread(service.correct_mail, item, text)
                     await _text(context.bot, chat, f'Запомнил правило.\n{rule}')
+            elif kind == 'overdue':
+                result = await asyncio.to_thread(service.act_on_overdue, item, 'move', text)
+                with suppress(TelegramError):
+                    await context.bot.edit_message_reply_markup(
+                        chat_id=update.effective_chat.id, message_id=version, reply_markup=None)
+                await _text(context.bot, chat, result)
             else:
                 result = await asyncio.to_thread(service.resolve_mail, item, 'delegate', text)
                 await _text(context.bot, chat, result)
@@ -596,29 +640,55 @@ class TelegramUI:
             await _text(context.bot, chat, str(exc))
 
 
+async def send_autonomy_report(bot: Bot, chat: Target, service: Service, decision_id: str, report: str, *,
+                               closed: bool = False) -> None:
+    button = _button('Вернуть на проверку', f'x:review:{decision_id}:{_scope(service)}')
+    await _text(bot, chat, f'Автопилот\n{report}', markup=None if closed else InlineKeyboardMarkup([[button]]))
+
+
 async def send_pending_mail(bot: Bot, chat: Target, service: Service) -> None:
     for decision_id, report in await asyncio.to_thread(service.pending_autonomy_reports):
-        button = _button('Вернуть на проверку', f'x:review:{decision_id}:{_scope(service)}')
-        await _text(bot, chat, f'Автопилот\n{report}', markup=InlineKeyboardMarkup([[button]]))
+        await send_autonomy_report(bot, chat, service, decision_id, report)
         await asyncio.to_thread(service.acknowledge_autonomy_report, decision_id)
     for item, mail, decision, count, proposal in await asyncio.to_thread(service.telegram_mail_actions):
         await send_mail_card(bot, chat, service, mail, decision, item, count, proposal)
         await asyncio.to_thread(service.mark_telegram_sent, f'mail:{item}')
 
 
+async def send_assignment_notice(bot: Bot, chat: Target, service: Service, text: str, kind: str, task: str, *,
+                                 closed: bool = False, recipient: str = '', overdue_controls: bool = False) -> None:
+    key = f'{task}:{_scope(service)}'
+    markup = None
+    if not closed and overdue_controls:
+        markup = InlineKeyboardMarkup([[
+            _button('Напомнить', f'o:remind:{key}'), _button('Перенести', f'o:move:{key}'),
+            _button('Забрать себе', f'o:take:{key}'),
+        ]])
+    elif not closed and kind != 'assign_owner':
+        markup = InlineKeyboardMarkup([[_button('Закрыть поручение', f't:close:{key}')]])
+    if recipient:
+        text = f'Кому · {recipient}\n{text}'
+    await _text(bot, chat, humanize_dates(text), markup=markup)
+
+
+async def send_followup_notice(bot: Bot, chat: Target, service: Service, notice: FollowupNotice, *,
+                               closed: bool = False, recipient: str = '') -> None:
+    markup = None
+    if not closed and notice.kind in ('reminder', 'escalation'):
+        key = f'{notice.id}:{_scope(service)}'
+        markup = InlineKeyboardMarkup([[_button('Остановить контроль ответа', f'f:close:{key}')]])
+    text = f'Кому · {recipient}\n{notice.text}' if recipient else notice.text
+    if notice.kind == 'escalation':
+        text = f'⚠️ Эскалация\n{text}'
+    await _text(bot, chat, text, markup=markup)
+
+
 async def send_task_notices(bot: Bot, chat: Target, service: Service) -> None:
-    scope = _scope(service)
     for key, text, kind, task in await asyncio.to_thread(service.telegram_assignment_notices):
-        markup = None
-        if kind != 'assign_owner':
-            markup = InlineKeyboardMarkup([[_button('Закрыть поручение', f't:close:{task}:{scope}')]])
-        await _text(bot, chat, text, markup=markup)
+        await send_assignment_notice(bot, chat, service, text, kind, task)
         await asyncio.to_thread(service.mark_telegram_sent, key)
     for notice in await asyncio.to_thread(service.tick_followup):
-        markup = None
-        if notice.kind in ('reminder', 'escalation'):
-            markup = InlineKeyboardMarkup([[_button('Остановить контроль ответа', f'f:close:{notice.id}:{scope}')]])
-        await _text(bot, chat, notice.text, markup=markup)
+        await send_followup_notice(bot, chat, service, notice)
         await asyncio.to_thread(service.acknowledge_followup, notice.id)
 
 
@@ -686,7 +756,7 @@ def build_application(settings: Settings, transcribe: Transcribe | None = None) 
     workspace = Workspace.load(settings.topics) if settings.topics and settings.topics.is_file() else None
     if workspace and settings.topic_owner not in settings.chats():
         raise ValueError('В TELEGRAM_CHATS нет владельца группы с темами.')
-    ui = TelegramUI(settings, transcribe or Deepgram(config.get('DEEPGRAM_API_KEY') or ''), workspace=workspace)
+    ui = TelegramUI(settings, transcribe or Deepgram(config.get('DEEPGRAM_API_KEY') or '', fallback=config.get('DEEPGRAM_API_KEY_2') or ''), workspace=workspace)
     transport = MailTransport.from_config(config)
 
     async def start(application: Application) -> None:
@@ -711,6 +781,7 @@ def build_application(settings: Settings, transcribe: Transcribe | None = None) 
         ui.callback, pattern=r'^(?:m:(?:approve|reject|delegate|edit):\d+|p:(?:approve|edit):\d+:\d+'
                              r'|a:confirm:\d+|(?:s:reply|r:remind):[0-9a-f]{24}'
                              r'|d:expand:\d{4}-\d{2}-\d{2}|t:close:a-[0-9a-f]{16}|f:close:\d+'
+                             r'|o:(?:remind|move|take):a-[0-9a-f]{16}'
                              r'|(?:q:ack|x:review):[0-9a-f]{24}):[0-9a-f]{10}$'))
     app.add_handler(MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.VOICE, ui.edit))
     app.add_error_handler(report_error)

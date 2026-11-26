@@ -4,8 +4,9 @@ import httpx
 
 
 class Deepgram:
-    def __init__(self, key: str, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(self, key: str, client: httpx.AsyncClient | None = None, fallback: str = '') -> None:
         self.key = key
+        self.fallback = fallback
         self.client = client
 
     async def __call__(self, audio: bytes) -> str:
@@ -24,9 +25,17 @@ class Deepgram:
         return result
 
     async def _transcribe(self, client: httpx.AsyncClient, audio: bytes) -> str:
+        try:
+            return await self._post(client, audio, self.key)
+        except httpx.HTTPStatusError as exc:
+            if self.fallback and exc.response.status_code in (401, 402, 403):
+                return await self._post(client, audio, self.fallback)
+            raise
+
+    async def _post(self, client: httpx.AsyncClient, audio: bytes, key: str) -> str:
         response = await client.post(
             'https://api.deepgram.com/v1/listen', content=audio,
-            headers={'Authorization': f'Token {self.key}', 'Content-Type': 'audio/ogg'},
+            headers={'Authorization': f'Token {key}', 'Content-Type': 'audio/ogg'},
             params={'model': 'nova-3', 'language': 'multi', 'language_hint': 'ru', 'punctuate': 'true'},
         )
         response.raise_for_status()

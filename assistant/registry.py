@@ -16,6 +16,7 @@ from .profile import Profile
 from .protocols import Mention, Protocol, known_owner, parse_protocol
 
 WRAPUP_SOURCE_PREFIX = 'meeting-wrapup:'
+TASK_UPDATE_PREFIX = 'telegram/task-update/'
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS assignment_protocols (
@@ -76,7 +77,8 @@ class Assignment:
 
     @property
     def meeting_count(self) -> int:
-        return len({mention.source.file for mention in self.mentions})
+        return len({mention.source.file for mention in self.mentions
+                    if not mention.source.file.startswith(TASK_UPDATE_PREFIX)})
 
     @property
     def active(self) -> bool:
@@ -144,7 +146,8 @@ class Registry:
         rows = self.db.execute(
             'SELECT task_id, payload FROM assignment_mentions WHERE profile_id=? '
             'AND (? IS NULL OR meeting_day IS NULL OR meeting_day<=?) '
-            'ORDER BY meeting_day IS NULL, meeting_day, file, CAST(substr(locator, 2) AS INTEGER)',
+            "ORDER BY meeting_day IS NULL, meeting_day, file LIKE 'telegram/task-update/%', "
+            'file, CAST(substr(locator, 2) AS INTEGER)',
             (self.profile.id, cutoff, cutoff),
         )
         return [(task_id, _decode(payload)) for task_id, payload in rows]
@@ -252,6 +255,19 @@ class Registry:
                     (self.profile.id, task_id, on.isoformat()),
                 )
 
+    def revise(self, task: Assignment, today: date, owner: str, due: date) -> None:
+        with self._write():
+            file = f'{TASK_UPDATE_PREFIX}{task.id}'
+            revision = self.db.execute(
+                'SELECT count(*) FROM assignment_mentions WHERE profile_id=? AND file=?',
+                (self.profile.id, file),
+            ).fetchone()[0] + 1
+            source = Source(file, 'Telegram', None, today.isoformat(), f'L{revision}', task.title)
+            mention = Mention(task.title, owner, due, None, False, source)
+            payload = json.dumps(asdict(mention), ensure_ascii=False, default=str)
+            self.db.execute('INSERT INTO assignment_mentions VALUES (?, ?, ?, ?, ?, ?)',
+                            (self.profile.id, file, source.locator, task.id, source.date, payload))
+
     def _queue(self, notice: Notice, key: str, today: date) -> bool:
         return bool(self.db.execute(
             'INSERT INTO assignment_outbox VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING',
@@ -300,14 +316,17 @@ class Registry:
                     continue
                 days = (due - today).days
                 if days < 0:
-                    kind, recipient = 'overdue', self.profile.name
-                    message = f'Просрочено «{task.title}». Срок — {due}, исполнитель — {task.owner or "не указан"}.'
+                    notice = self.overdue_notice(task)
                 elif days <= self.profile.reminder_days and known_owner(task.owner):
-                    kind, recipient = 'due_soon', task.owner
                     message = f'Проверьте исполнение «{task.title}». Срок — {due}.'
+                    notice = Notice('due_soon', task.id, task.owner, message)
                 else:
                     continue
-                notice = Notice(kind, task.id, recipient, message)
                 if self._queue(notice, due.isoformat(), today):
                     notices.append(notice)
             return tuple(notices)
+
+    def overdue_notice(self, task: Assignment) -> Notice:
+        due, _ = task.deadline
+        message = f'Просрочено «{task.title}». Срок — {due}, исполнитель — {task.owner or "не указан"}.'
+        return Notice('overdue', task.id, self.profile.name, message)
