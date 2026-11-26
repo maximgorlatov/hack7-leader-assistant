@@ -15,6 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
+from telegram.request import HTTPXRequest
 from telegram import Bot
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 
@@ -461,7 +462,7 @@ async def run(args) -> None:
         if not token or not profile:
             raise ValueError('В .env нужны TELEGRAM_BOT_TOKEN и профиль владельца форума в TELEGRAM_CHATS.')
         check_plan(workspace)
-        async with Bot(token) as bot:
+        async with Bot(token, request=HTTPXRequest(connect_timeout=20, read_timeout=40, write_timeout=40, pool_timeout=30)) as bot:
             await seed(settings, workspace, profile, bot, root / 'history')
         print('История и вводные опубликованы. Повторный запуск использует журнал.')
 

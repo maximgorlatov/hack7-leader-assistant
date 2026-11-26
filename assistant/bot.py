@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from telegram import Bot, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction as TelegramAction, ChatType, ParseMode
 from telegram.error import RetryAfter, TelegramError
+from telegram.request import HTTPXRequest
 from telegram.ext import (
     Application, CallbackQueryHandler, CommandHandler, ContextTypes, Defaults, MessageHandler, filters,
 )
@@ -774,7 +775,9 @@ def build_application(settings: Settings, transcribe: Transcribe | None = None) 
             with suppress(TelegramError, OSError):
                 await _text(context.bot, location[0], 'Действие прервалось. Повторите попытку.')
 
-    app = (Application.builder().token(token).defaults(Defaults(parse_mode=ParseMode.HTML))
+    app = (Application.builder().token(token)
+           .request(HTTPXRequest(connect_timeout=20, read_timeout=40, write_timeout=40, pool_timeout=30))
+           .get_updates_request(HTTPXRequest(connect_timeout=20, read_timeout=60, write_timeout=40, pool_timeout=30)).defaults(Defaults(parse_mode=ParseMode.HTML))
            .post_init(start).post_stop(stop).post_shutdown(stop).build())
     app.add_handler(CommandHandler(['start', 'plan', 'metrics', 'protocol', 'profile', 'ask', 'reset'], ui.command))
     app.add_handler(CallbackQueryHandler(
