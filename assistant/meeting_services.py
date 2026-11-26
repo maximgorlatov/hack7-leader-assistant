@@ -1,0 +1,236 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import io
+import json
+import os
+import time
+import wave
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
+
+from dotenv import load_dotenv
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
+
+SAMPLE_RATE = 16_000
+GEMINI = 'https://generativelanguage.googleapis.com/v1beta'
+
+
+@dataclass(frozen=True)
+class Segment:
+    speaker: int | None
+    start: float
+    end: float
+    text: str
+
+
+def deepgram_segments(event: dict) -> list[Segment]:
+    alternative, *_ = event.get('channel', {}).get('alternatives') or [{}]
+    words = alternative.get('words', [])
+    result = []
+    for word in words:
+        speaker = word.get('speaker')
+        text = word.get('punctuated_word') or word['word']
+        if result and result[-1].speaker == speaker:
+            prev = result.pop()
+            result.append(Segment(speaker, prev.start, word['end'], f'{prev.text} {text}'))
+        else:
+            result.append(Segment(speaker, word['start'], word['end'], text))
+    if not result and (text := alternative.get('transcript', '').strip()):
+        start = event.get('start', 0)
+        result.append(Segment(None, start, start + event.get('duration', 0), text))
+    return result
+
+
+class Deepgram:
+    def __init__(self, *, on_speech: Callable[[str], None], keyterms: list[str]) -> None:
+        api_key = os.environ.get('DEEPGRAM_API_KEY')
+        if not api_key:
+            raise ValueError('Задайте DEEPGRAM_API_KEY')
+        options = {
+            'model': 'nova-3', 'language': 'ru', 'diarize_model': 'v1',
+            'encoding': 'linear16', 'sample_rate': SAMPLE_RATE, 'channels': 1,
+            'interim_results': 'true', 'smart_format': 'true', 'endpointing': 350,
+            'keyterm': keyterms,
+        }
+        self.connection = connect(
+            f'wss://api.deepgram.com/v1/listen?{urlencode(options, doseq=True)}',
+            additional_headers={'Authorization': f'Token {api_key}'},
+            open_timeout=10, close_timeout=2,
+        )
+        self.on_speech = on_speech
+        self.segments: list[Segment] = []
+        self.queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=80)
+        self.error: str | None = None
+        self.closing = False
+        self.finished = False
+        self.audio_bytes = 0
+
+    def feed(self, data: str) -> None:
+        if self.closing or self.error:
+            return
+        try:
+            packet = base64.b64decode(data, validate=True)
+            if len(packet) != 4096:
+                raise ValueError('Неверный размер PCM-пакета')
+            self.queue.put_nowait(packet)
+        except (ValueError, binascii.Error, asyncio.QueueFull):
+            self.error = 'Поток PCM из Chromium повреждён или переполнен'
+
+    async def __aenter__(self) -> Deepgram:
+        self.socket = await self.connection.__aenter__()
+        self.sender = asyncio.create_task(self._send())
+        self.receiver = asyncio.create_task(self._receive())
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        for task in (self.sender, self.receiver):
+            task.cancel()
+        await asyncio.gather(self.sender, self.receiver, return_exceptions=True)
+        await self.connection.__aexit__(*exc)
+
+    async def _send(self) -> None:
+        try:
+            while True:
+                try:
+                    packet = await asyncio.wait_for(self.queue.get(), timeout=3)
+                except TimeoutError:
+                    await self.socket.send('{"type":"KeepAlive"}')
+                    continue
+                if packet is None:
+                    await self.socket.send('{"type":"CloseStream"}')
+                    return
+                await self.socket.send(packet)
+                self.audio_bytes += len(packet)
+        except ConnectionClosed as exc:
+            self.error = f'Deepgram прервал отправку, код {exc.code}'
+
+    async def _receive(self) -> None:
+        try:
+            async for message in self.socket:
+                event = json.loads(message)
+                if event.get('type') == 'Error':
+                    self.error = 'Deepgram вернул ошибку распознавания'
+                    return
+                if event.get('type') == 'Metadata' and self.closing:
+                    self.finished = True
+                if event.get('type') != 'Results':
+                    continue
+                segments = deepgram_segments(event)
+                if segments and not self.closing:
+                    self.on_speech(' '.join(segment.text for segment in segments))
+                if event.get('is_final'):
+                    self.segments.extend(segments)
+            if not self.closing:
+                self.error = 'Deepgram закрыл поток во время встречи'
+        except ConnectionClosed as exc:
+            self.error = f'Deepgram закрыл поток, код {exc.code}'
+        except (ValueError, TypeError, KeyError):
+            self.error = 'Deepgram вернул результат неожиданного формата'
+
+    async def finish(self) -> None:
+        self.closing = True
+        if self.error:
+            return
+        try:
+            await asyncio.wait_for(self.queue.put(None), timeout=1)
+            await asyncio.wait_for(asyncio.gather(self.sender, self.receiver), timeout=8)
+        except TimeoutError:
+            self.error = 'Deepgram не подтвердил завершение потока за отведённое время'
+        if not self.error and not self.finished:
+            self.error = 'Deepgram закрыл поток без итоговых метаданных'
+
+
+def gemini_key() -> str:
+    load_dotenv(Path.home() / '.config/gemini.env')
+    key = os.environ.get('GEMINI_API_KEY') or os.environ.get('GOOGLE_API_KEY')
+    if not key:
+        raise ValueError('Задайте GEMINI_API_KEY в окружении или ~/.config/gemini.env')
+    return key
+
+
+def gemini_json(method: str, payload: dict, *, timeout: int) -> dict:
+    request = Request(
+        f'{GEMINI}/{method}',
+        data=json.dumps(payload, ensure_ascii=False).encode(),
+        headers={'Content-Type': 'application/json', 'x-goog-api-key': gemini_key()},
+    )
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            return json.load(response)
+    except HTTPError as exc:
+        raise RuntimeError(f'Gemini вернул HTTP {exc.code}') from None
+
+
+def model_method(model: str) -> str:
+    return f'models/{quote(model, safe="")}:generateContent'
+
+
+class Voice:
+    def __init__(self, piper_model: Path | None) -> None:
+        self.piper_model = piper_model
+        self.piper = None
+
+    def say(self, text: str) -> bytes:
+        start = time.monotonic()
+        if self.piper_model is not None:
+            audio = self._piper(text)
+        else:
+            audio = self._gemini(text)
+        with wave.open(io.BytesIO(audio), 'rb') as wav:
+            duration = wav.getnframes() / wav.getframerate()
+        elapsed = time.monotonic() - start
+        print(f'TTS {self.name}: синтез {elapsed:.3f} с, аудио {duration:.2f} с', flush=True)
+        return audio
+
+    @property
+    def name(self) -> str:
+        return 'Piper' if self.piper_model is not None else 'Gemini Iapetus'
+
+    def _piper(self, text: str) -> bytes:
+        if self.piper is None:
+            try:
+                import onnxruntime
+                from piper import PiperVoice
+                from piper.config import PiperConfig
+            except ImportError:
+                raise ValueError('Для --piper-model установите piper-tts') from None
+            model = self.piper_model
+            config = PiperConfig.from_dict(json.loads(Path(f'{model}.json').read_text(encoding='utf-8')))
+            options = onnxruntime.SessionOptions()
+            options.intra_op_num_threads = 2
+            options.inter_op_num_threads = 1
+            session = onnxruntime.InferenceSession(str(model), sess_options=options,
+                                                   providers=['CPUExecutionProvider'])
+            self.piper = PiperVoice(session, config)
+        output = io.BytesIO()
+        with wave.open(output, 'wb') as wav:
+            self.piper.synthesize_wav(text, wav)
+        return output.getvalue()
+
+    @staticmethod
+    def _gemini(text: str) -> bytes:
+        model = os.environ.get('GEMINI_TTS_MODEL', 'gemini-3.8-flash-lite-tts')
+        response = gemini_json('interactions', {
+            'model': model,
+            'input': text,
+            'store': False,
+            'response_format': {'type': 'audio'},
+            'generation_config': {'speech_config': [{'voice': 'Iapetus'}]},
+        }, timeout=20)
+        try:
+            audio = next(part for step in reversed(response['steps']) if step['type'] == 'model_output'
+                         for part in step['content'] if part['type'] == 'audio')
+            wav = base64.b64decode(audio['data'], validate=True)
+        except (KeyError, IndexError, StopIteration, ValueError):
+            raise RuntimeError('Gemini не вернул аудио TTS') from None
+        if not wav.startswith(b'RIFF'):
+            raise RuntimeError('Gemini TTS вернул аудио без WAV-заголовка')
+        return wav
