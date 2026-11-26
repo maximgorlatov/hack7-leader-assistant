@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}{{ item.title }} · Запись встречи{% endblock %}
+{% block body %}
+<div class="stack" id="record-detail" data-profile="{{ profile.id }}" data-id="{{ item.id }}" data-csrf="{{ csrf }}">
+  <nav aria-label="Разделы"><a href="/record?profile={{ profile.id }}">Запись встречи</a><a href="/record/{{ profile.id }}/tasks">Поручения</a></nav>
+  <h1>{{ item.title }}</h1>
+  <p class="muted">{{ item.get('ended_at', item.created_at)[:10] }} · {{ profile.name }}</p>
+  {% if item.error %}<p class="error" role="alert">{{ item.error }}</p>{% endif %}
+  {% if item.status == 'uploading' %}
+  <p>Загрузка ещё идёт. Запись досылается со страницы рекордера.</p>
+  {% elif item.status in ('queued', 'processing') %}
+  <p>Идёт разбор встречи. Страница обновится, когда он завершится.</p>
+  <span id="record-processing" hidden></span>
+  {% endif %}
+  {% if audio %}
+  <section class="card stack">
+    <h2>Аудиозапись</h2>
+    <audio controls preload="metadata" style="width:100%" src="/record/{{ profile.id }}/meeting/{{ item.id }}/audio"></audio>
+  </section>
+  {% endif %}
+  {% if draft %}
+  <section class="card stack">
+    <h2>{{ 'Протокол утверждён' if draft.status == 'approved' else 'Протокол на утверждение' }}</h2>
+    <div style="white-space:pre-wrap;overflow-wrap:anywhere">{{ draft.body }}</div>
+    {% if draft.status != 'approved' %}
+    <p class="muted">Правки доступны по кнопке «Править» в теме «🎥 Встречи».</p>
+    <div class="actions">
+      <button class="primary" data-action="approve" data-revision="{{ draft.revision }}">
+        {{ 'Повторить отправку' if draft.status == 'approving' else 'Подтвердить и разослать' }}
+      </button>
+    </div>
+    {% endif %}
+  </section>
+  {% endif %}
+  {% if transcript %}
+  <details class="card">
+    <summary>Расшифровка</summary>
+    <div style="white-space:pre-wrap;overflow-wrap:anywhere">{{ transcript }}</div>
+  </details>
+  {% endif %}
+  <div class="actions">
+    {% if item.status in ('queued', 'processing', 'error') %}<button data-action="retry">Повторить разбор</button>{% endif %}
+    {% if item.status in ('ready', 'error') %}<button data-action="delete">Удалить запись</button>{% endif %}
+  </div>
+  <p id="detail-status" role="status"></p>
+</div>
+<script type="module" src="/record/assets/record.js"></script>
+{% endblock %}

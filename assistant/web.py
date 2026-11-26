@@ -15,6 +15,7 @@ from starlette.datastructures import FormData
 
 from .profile import DEFAULT_ROUTES, TimeAssumptions, WEEKDAYS
 from .profile_store import Profiles
+from .recording_web import recorder_routes
 from .service import Service
 from .settings import Settings
 
@@ -177,6 +178,7 @@ def create_app(settings: Settings | None = None, *, lifespan=None) -> FastAPI:
                 raise HTTPException(403)
             return await run_in_threadpool(persist, profile_id, form)
 
+    app.include_router(recorder_routes(settings, profiles, authenticated, csrf, render))
     return app
 
 

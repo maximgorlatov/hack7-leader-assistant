@@ -250,6 +250,47 @@ class Memory:
             self._db.execute('BEGIN')
             yield
 
+    def _vectors(self, fragments: list[_Fragment]) -> list[tuple[float, ...]]:
+        vectors = []
+        for offset in range(0, len(fragments), _BATCH_SIZE):
+            batch = [fragment.embedding_text() for fragment in fragments[offset:offset + _BATCH_SIZE]]
+            vectors.extend(validate_vectors(self.embeddings.embed(batch, 'doc'), len(batch)))
+        if vectors and any(len(row) != len(vectors[0]) for row in vectors):
+            raise EmbeddingError('Размерность эмбеддингов изменилась при индексации')
+        return vectors
+
+    def index_recording(self, profile: Profile | str, path: Path, title: str, day: str) -> None:
+        profile_id = _profile_id(profile)
+        fragments = list(_transcript_fragments(path, title, day))
+        vectors = self._vectors(fragments)
+        if not vectors:
+            return
+        dimension = len(vectors[0])
+        pack = struct.Struct(f'<{dimension}f').pack
+        with self._db:
+            self._db.execute('BEGIN IMMEDIATE')
+            config = self._db.execute('SELECT provider, dimension FROM memory_profiles WHERE profile_id=?',
+                                      (profile_id,)).fetchone()
+            if config and config['dimension'] and tuple(config) != (self.embeddings.name, dimension):
+                raise EmbeddingError('Провайдер или размерность записи отличаются от индекса')
+            self._db.execute('INSERT OR REPLACE INTO memory_profiles VALUES (?, ?, ?)',
+                             (profile_id, self.embeddings.name, dimension))
+            self._db.execute('DELETE FROM memory_fragments WHERE profile_id=? AND file=? AND seq<0',
+                             (profile_id, str(path)))
+            first = self._db.execute('SELECT min(seq) FROM memory_fragments WHERE profile_id=?',
+                                     (profile_id,)).fetchone()[0]
+            start = min(first or 0, 0) - len(fragments)
+            self._db.executemany(
+                'INSERT INTO memory_fragments VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                ((profile_id, seq, *asdict(fragment.source).values(), '', '', '', '', pack(*vector))
+                 for seq, (fragment, vector) in enumerate(zip(fragments, vectors, strict=True), start)),
+            )
+
+    def remove_recording(self, profile: Profile | str, path: Path) -> None:
+        with self._db:
+            self._db.execute('DELETE FROM memory_fragments WHERE profile_id=? AND file=? AND seq<0',
+                             (_profile_id(profile), str(path)))
+
     def index(self, profile: Profile | str, dataset: str | Path, protocols: str | Path,
               *, protocol_year: int | None = None) -> dict[str, int]:
         profile_id = _profile_id(profile)
@@ -257,12 +298,7 @@ class Memory:
         source = dataset / 'org_structure.csv'
         organization = Organization.load(source) if source.is_file() else Organization(())
         fragments = list(_fragments(dataset, Path(protocols).resolve(), protocol_year))
-        vectors = []
-        for offset in range(0, len(fragments), _BATCH_SIZE):
-            batch = [fragment.embedding_text() for fragment in fragments[offset:offset + _BATCH_SIZE]]
-            vectors.extend(validate_vectors(self.embeddings.embed(batch, 'doc'), len(batch)))
-        if vectors and any(len(row) != len(vectors[0]) for row in vectors):
-            raise EmbeddingError('Размерность эмбеддингов изменилась при индексации')
+        vectors = self._vectors(fragments)
         dimension = len(vectors[0]) if vectors else 0
         vector_format = struct.Struct(f'<{dimension}f')
         rows = []
@@ -275,7 +311,16 @@ class Memory:
                          fragment.status, fragment.origin, vector_format.pack(*vector)))
 
         with self._db:
-            self._db.execute('DELETE FROM memory_fragments WHERE profile_id = ?', (profile_id,))
+            self._db.execute('BEGIN IMMEDIATE')
+            recordings = self._db.execute(
+                'SELECT provider, dimension FROM memory_profiles WHERE profile_id=? AND EXISTS ('
+                'SELECT 1 FROM memory_fragments WHERE profile_id=? AND seq<0)', (profile_id, profile_id),
+            ).fetchone()
+            if recordings:
+                if recordings['provider'] != self.embeddings.name or dimension not in (0, recordings['dimension']):
+                    raise EmbeddingError('Провайдер или размерность архива отличаются от индекса записей')
+                dimension = recordings['dimension']
+            self._db.execute('DELETE FROM memory_fragments WHERE profile_id = ? AND seq>=0', (profile_id,))
             self._db.execute('DELETE FROM memory_people WHERE profile_id = ?', (profile_id,))
             self._db.executemany('INSERT INTO memory_fragments VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', rows)
             self._db.executemany('INSERT INTO memory_people VALUES (?, ?, ?)',
@@ -285,7 +330,8 @@ class Memory:
         return counts
 
     def search(self, profile: Profile | str, query: str, k: int = 5, *,
-               kinds: tuple[str, ...] = (), extra: tuple[Source, ...] = ()) -> list[SearchHit]:
+               kinds: tuple[str, ...] = (), extra: tuple[Source, ...] = (),
+               recordings_only: bool = False) -> list[SearchHit]:
         profile_id = _profile_id(profile)
         if k < 0:
             raise ValueError('k должно быть неотрицательным')
@@ -299,7 +345,8 @@ class Memory:
             rows = self._db.execute('SELECT * FROM memory_fragments WHERE profile_id = ? ORDER BY seq',
                                     (profile_id,)).fetchall()
 
-        rows = [row for row in rows if not kinds or row['kind'] in kinds]
+        rows = [row for row in rows if (not recordings_only or row['seq'] < 0)
+                and (not kinds or row['kind'] in kinds)]
         extra = tuple(source for source in extra if not kinds or source.kind in kinds)
         if not rows and not extra:
             return []
@@ -319,7 +366,15 @@ class Memory:
             candidates.extend(zip(sources, vectors, strict=True))
         hits = [SearchHit(sum(a * b for a, b in zip(vector, candidate, strict=True)), source)
                 for source, candidate in candidates]
-        return sorted(hits, key=lambda hit: -hit.score)[:k]
+        title_query = f' {_title_key(query)} '
+        recording_files = {row['file'] for row in rows if row['seq'] < 0}
+
+        def rank(hit: SearchHit) -> tuple[bool, float]:
+            title = _title_key(hit.source.meeting or '')
+            named_recording = hit.source.file in recording_files and bool(title) and f' {title} ' in title_query
+            return named_recording, hit.score
+
+        return sorted(hits, key=rank, reverse=True)[:k]
 
 
 @dataclass(frozen=True)

@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Поручения · Запись встречи{% endblock %}
+{% block body %}
+<div class="stack">
+  <nav aria-label="Разделы"><a href="/record?profile={{ profile.id }}">Запись встречи</a></nav>
+  <h1>Поручения</h1>
+  <section class="card stack">
+    <h2>Ждут утверждения</h2>
+    {% for task in pending %}
+    <div class="row">
+      <span>{{ task.mention.title }}<br><small>{{ task.mention.owner or 'Исполнитель уточняется' }}</small></span>
+      <span>{{ task.mention.due or task.mention.due_note or 'Срок уточняется' }}</span>
+    </div>
+    {% else %}<p class="muted">Нет поручений на утверждении.</p>{% endfor %}
+  </section>
+  <section class="card stack">
+    <h2>Реестр поручений</h2>
+    {% for task in assignments %}
+    <div class="row">
+      <span>{{ task.title }}<br><small>{{ task.owner or 'Исполнитель уточняется' }} · {{ task.deadline[0] or task.deadline[1] or 'Срок уточняется' }}</small></span>
+      <span>{{ 'Сделано' if not task.active else 'Просрочено' if task.overdue(today) else 'В работе' }}</span>
+    </div>
+    {% else %}<p class="muted">Реестр пока пуст.</p>{% endfor %}
+  </section>
+</div>
+{% endblock %}

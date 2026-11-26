@@ -1,0 +1,101 @@
+{% extends "base.html" %}
+{% block title %}Запись встречи · ИИ-помощник{% endblock %}
+{% block body %}
+<style>
+.record-layout{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(250px,.7fr);gap:1rem;align-items:start}
+.recorder{padding:clamp(1rem,3vw,2rem)}
+.recorder select{color:inherit;background:#fcfdfc;border:1px solid #9eb1a4;border-radius:7px;font:inherit;padding:.55rem .65rem;width:100%}
+.record-controls{display:grid;grid-template-columns:1fr auto;align-items:center;gap:.65rem}
+#record-toggle{justify-content:center;min-height:64px;font-size:1.12rem}
+#record-toggle[data-recording]{background:#9e352e;border-color:#9e352e}
+#timer{font-size:clamp(1.45rem,4vw,2.15rem);font-variant-numeric:tabular-nums;line-height:1}
+.levels{display:grid;grid-template-columns:1fr 1fr;gap:1rem}
+meter{width:100%;height:1rem}
+.record-list{list-style:none;margin:0;padding:0}
+.record-list li{padding:.65rem 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.record-list li:last-child{border:0}
+.record-list a{font-weight:650}
+.record-list small{display:block}
+details summary{cursor:pointer;font-weight:650}
+details[open] summary{margin-bottom:.65rem}
+button:disabled{cursor:default;opacity:.55}
+[hidden]{display:none!important}
+@media(max-width:740px){.record-layout{grid-template-columns:1fr}}
+</style>
+<div class="stack" id="record-app" data-profile="{{ profile.id }}" data-csrf="{{ csrf }}"
+     data-part-bytes="{{ part_bytes }}" data-max-bytes="{{ max_bytes }}">
+  <div class="bar">
+    <h1>Запись встречи</h1>
+    <nav aria-label="Разделы">
+      <a href="/?profile={{ profile.id }}">Панель</a>
+      <a href="/record/{{ profile.id }}/tasks">Поручения</a>
+    </nav>
+  </div>
+  {% if accounts|length > 1 %}
+  <nav aria-label="Профили">
+    {% for person in accounts %}
+    <a href="/record?profile={{ person.id }}"{% if person.id == profile.id %} aria-current="page"{% endif %}>{{ person.name }}</a>
+    {% endfor %}
+  </nav>
+  {% endif %}
+  <div class="record-layout">
+    <section class="recorder card stack" aria-label="Записать">
+      <label>Название встречи<input id="meeting-title" required maxlength="160" placeholder="Например, Сверка плана работ"></label>
+      <label>Источники звука
+        <select id="capture-mode">
+          <option value="tab">Вкладка и микрофон</option>
+          <option value="mic">Только микрофон</option>
+        </select>
+      </label>
+      <p id="capture-hint" class="muted">В окне Chrome выберите вкладку звонка и включите «Поделиться звуком вкладки».</p>
+      <div class="levels">
+        <label>Микрофон<meter id="mic-level" min="0" max="1" value="0"></meter></label>
+        <label>Звук вкладки<meter id="tab-level" min="0" max="1" value="0"></meter></label>
+      </div>
+      <div class="record-controls">
+        <button class="primary" id="record-toggle" type="button" disabled>Начать запись</button>
+        <time id="timer" aria-label="Длительность">00:00</time>
+      </div>
+      <p id="silence" role="alert" class="error" hidden>20 секунд без звука. Проверьте микрофон и звук вкладки.</p>
+      <p class="muted" id="capture-status" role="status">Предупредите участников перед записью.</p>
+      <p class="error" id="record-error" role="alert" hidden></p>
+      <p class="muted" id="upload-status" role="status" hidden></p>
+      <details id="record-settings" open>
+        <summary>Настройки записи</summary>
+        <div class="stack">
+          <label>Микрофон<select id="microphone"><option value="">Системный микрофон</option></select></label>
+          <div class="actions"><button id="mic-test" type="button" disabled>Проверить микрофон · 5 с</button></div>
+          <label>Распознавание на русском
+            <select id="recognition">
+              <option value="deepgram">Deepgram Nova-3{% if not deepgram %} · требуется ключ{% endif %}</option>
+              <option value="speechkit"{% if not speechkit %} disabled{% endif %}>Yandex SpeechKit{% if not speechkit %} · требуется ключ{% endif %}</option>
+            </select>
+          </label>
+          <label>Куда отправить итоги после утверждения
+            <select id="delivery">
+              <option value="telegram">Telegram</option>
+              <option value="email">Telegram и почта участникам</option>
+            </select>
+          </label>
+          <label id="recipient-field" hidden>Почта участников<input id="recipients" placeholder="Адреса через запятую"></label>
+          <label class="inline"><input type="checkbox" id="confirm-record" checked>Спрашивать перед записью, предупреждены ли участники</label>
+        </div>
+      </details>
+      <details>
+        <summary>Загрузить файл</summary>
+        <div class="stack">
+          <label>Запись встречи · MP3, M4A, MP4 или WAV<input type="file" id="audio-file" accept=".mp3,.m4a,.mp4,.wav"></label>
+          <div class="actions"><button id="upload-file" type="button" disabled>Загрузить и разобрать</button></div>
+        </div>
+      </details>
+      <noscript>Для записи и загрузки включите JavaScript.</noscript>
+    </section>
+    <section class="card stack" aria-labelledby="recent-title">
+      <h2 id="recent-title">Последние записи</h2>
+      <p class="muted" id="empty-recent">Пока нет записей.</p>
+      <ol class="record-list" id="recent"></ol>
+    </section>
+  </div>
+</div>
+<script type="module" src="/record/assets/record.js"></script>
+{% endblock %}

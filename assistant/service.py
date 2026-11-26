@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 from collections.abc import Callable, Iterator
@@ -42,6 +43,7 @@ from .triage import INTERNAL_ROLES, Decision, Triage
 if TYPE_CHECKING:
     from .meeting_wrapup import Wrapup
 
+LOG = logging.getLogger(__name__)
 SCHEMA = ARTIFACTS + '''
 CREATE TABLE IF NOT EXISTS mail_items (
     id INTEGER PRIMARY KEY,
@@ -115,6 +117,7 @@ CREATE TABLE IF NOT EXISTS meeting_requests (
 '''
 DEMO_PLAN_DAY = date(2026, 12, 8)
 DEMO_METRICS_DAY = date(2026, 12, 11)
+RECORDING_SOURCE_PREFIX = f'{WRAPUP_SOURCE_PREFIX}recording:'
 
 CORRECTION_ACTIONS = {
     'всегда ко мне': Action.ASK,
@@ -482,6 +485,14 @@ class Service:
         if self.profile.id == self.settings.dataset_profile:
             return Path(self.settings.env().get('ASSISTANT_PROTOCOLS') or self.dataset.parent / 'protocols')
         return self.dataset / 'protocols'
+
+    @contextmanager
+    def chat_memory(self) -> Iterator[Memory]:
+        with Memory(self.directory / 'chat-memory.sqlite3', HashEmbeddings()) as memory:
+            archive = self._protocol_archive()
+            if archive.is_dir() and not memory.indexed(self.profile):
+                memory.index(self.profile, self.dataset, archive)
+            yield memory
 
     def _triage(self, db: sqlite3.Connection, *, with_provider: bool = False) -> Triage:
         provider = self.provider
@@ -970,12 +981,9 @@ class Service:
                 'SELECT role, body FROM (SELECT id, role, body FROM conversation ORDER BY id DESC LIMIT 10) ORDER BY id'
             )]
             routes = triage.routes
-        archive = self._protocol_archive()
         local_sources = tuple(source for row in approved for source in
                               protocol_sources(f'telegram/protocol-{row["id"]}.txt', row['body'], row['meeting_day']))
-        with Memory(self.directory / 'chat-memory.sqlite3', HashEmbeddings()) as memory:
-            if archive.is_dir() and not memory.indexed(self.profile):
-                memory.index(self.profile, self.dataset, archive)
+        with self.chat_memory() as memory:
             search_query = question
             if len(question.split()) <= 5:
                 earlier = next((turn['body'] for turn in reversed(history) if turn['role'] == 'user'), '')
@@ -997,7 +1005,7 @@ class Service:
             'assignments': [{'id': task.id, 'title': task.title, 'owner': people.get(task.owner, task.owner),
                              'deadline': task.deadline, 'overdue': task.overdue(today),
                              'source': _chat_source(task.mentions[-1].source)} for task in assignments if task.active],
-            'protocols': [{**_chat_source(hit.source), 'fragment': hit.source.fragment}
+            'protocols': [{**_chat_source(hit.source), 'kind': hit.source.kind, 'fragment': hit.source.fragment}
                           for hit in hits if hit.score > 0],
             'history': history,
             'people': people,
@@ -1472,7 +1480,8 @@ class Service:
             raise ValueError('Укажите фактическое время окончания встречи, не в будущем.')
         if not body.strip() or len(body) > 100_000:
             raise ValueError('Текст протокола должен содержать от 1 до 100 000 символов.')
-        if not recipients or any(not ADDRESS.fullmatch(address) for address in recipients):
+        if (not recipients and not source.startswith(RECORDING_SOURCE_PREFIX)
+                or any(not ADDRESS.fullmatch(address) for address in recipients)):
             raise ValueError('Укажите адреса участников встречи.')
         with self.database() as db, db:
             db.execute('BEGIN IMMEDIATE')
@@ -1492,6 +1501,25 @@ class Service:
             elapsed = (ready - ended).total_seconds()
             self._event(db, 'protocol_ready', f'Протокол готов за {elapsed:.1f} с')
             return Draft(cursor.lastrowid, body, 1, 'draft')
+
+    def recording_draft(self, recording_id: str) -> Draft | None:
+        with self.database() as db:
+            row = db.execute('SELECT * FROM drafts WHERE source=?',
+                             (f'{RECORDING_SOURCE_PREFIX}{recording_id}',)).fetchone()
+            return self._draft(row) if row else None
+
+    def _save_recording_approval(self, source: str, body: str) -> None:
+        recording_id = source.removeprefix(RECORDING_SOURCE_PREFIX)
+        if recording_id == source or not re.fullmatch(r'[a-f0-9]{32}', recording_id):
+            return
+        from .meeting_protocol import atomic_write
+
+        try:
+            atomic_write(self.directory / 'recordings' / recording_id / 'approved-Summary.txt', body + '\n')
+        except FileNotFoundError:
+            pass  # The recording may have been deleted after its draft was published.
+        except OSError as exc:
+            LOG.warning('Не сохранена копия утверждённого протокола %s (%s)', recording_id, type(exc).__name__)
 
     def stage_meeting_wrapup(self, meeting_id: str, wrapup: Wrapup, ended_at: datetime,
                              recipients: tuple[str, ...]) -> Draft:
@@ -1661,6 +1689,7 @@ class Service:
                 row = self._draft_row(db, item, revision)
             if row['status'] == 'approved':
                 materialize(db, self.directory)
+                self._save_recording_approval(row['source'], row['body'])
                 return 'Протокол уже утверждён. Локальная рассылка готова.'
 
             file = f'telegram/protocol-{item}.txt'
@@ -1688,8 +1717,9 @@ class Service:
             with db:
                 db.execute('BEGIN IMMEDIATE')
                 if self._draft_row(db, item, revision)['status'] != 'approved':
-                    queue_mail(db, f'protocol:{item}', 'protocol', recipients,
-                               f'Протокол · {protocol.title}', row['body'], self.clock())
+                    if recipients:
+                        queue_mail(db, f'protocol:{item}', 'protocol', recipients,
+                                   f'Протокол · {protocol.title}', row['body'], self.clock())
                     for index, (start, end, title) in enumerate(events):
                         queue_event(db, f'protocol:{item}:event:{index}', title, start, end,
                                     self.clock(), 'followup', recipients)
@@ -1714,6 +1744,7 @@ class Service:
                     self._event(db, 'assignments_dispatched',
                                 f'Поручения разосланы · {count}. Встреч в календаре · {len(events)}')
             materialize(db, self.directory)
+            self._save_recording_approval(row['source'], row['body'])
         calendar_status = f'Встречи в календаре · {len(events)}.'
         if events:
             try:
