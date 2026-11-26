@@ -13,7 +13,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import FormData
 
-from .profile import TimeAssumptions, WEEKDAYS
+from .profile import DEFAULT_ROUTES, TimeAssumptions, WEEKDAYS
 from .profile_store import Profiles
 from .service import Service
 from .settings import Settings
@@ -36,6 +36,8 @@ TEMPLATES = Environment(
 def form_values(data: dict) -> dict:
     return {
         **data, 'protected_slots': [*data.get('protected_slots', []), {}],
+        'operations_assignee': (data['operations_assignee'] if data.get('operations_assignee') is not None
+                                else data.get('routes', DEFAULT_ROUTES).get('access', '')),
         'authority': data.get('authority', {}),
         'time_assumptions': {**vars(TimeAssumptions()), **data.get('time_assumptions', {})},
     }
@@ -46,6 +48,8 @@ def apply_form(data: dict, form: FormData, *, create: bool) -> dict:
         return str(form.get(name, '')).strip()
 
     data.update(name=value('name'), timezone=value('timezone'), style=value('style'))
+    if 'operations_assignee' in form:
+        data['operations_assignee'] = value('operations_assignee')
     if create:
         data['id'] = value('id')
     if not data['timezone']:

@@ -20,6 +20,7 @@
 <section class="card stack">
 <h2>Полномочия</h2>
 <div class="grid">
+<label>Кому передавать внутренние запросы <small>Имя, должность или ID в оргструктуре</small><input name="operations_assignee" value="{{ data.operations_assignee }}"></label>
 <label>Лимит разового внутреннего расхода, ₽<input name="expense_limit_rub" type="number" min="0" value="{{ data.authority.expense_limit_rub|default(0) }}" required></label>
 <label>Напоминать о поручении за N дней<input name="reminder_days" type="number" min="0" value="{{ data.reminder_days|default(2) }}" required></label>
 <label>VIP-отправители <small>Имя или e-mail, один на строку</small><textarea name="vip_senders" rows="3">{{ data.vip_senders|default([])|join('\n') }}</textarea></label>

@@ -25,6 +25,7 @@ rhythm:
 authority:
   expense_limit_rub: 20000
 reminder_days: 2
+operations_assignee: p08
 style: Коротко и по делу. В письмах указывать конкретный следующий шаг и срок.
 timezone: Europe/Moscow
 protected_categories: [стратегия, один на один, клиент, партнёр]
@@ -56,10 +57,6 @@ routing_rules:
     action: делегировать
     route: service
     reason: Передать разбор запроса клиентскому сервису.
-  - categories: [доступы]
-    action: делегировать
-    route: access
-    reason: Передать ассистенту на подготовку. Выдача доступа после кадрового решения.
   - categories: [приглашение]
     patterns: ['спикер|выступить']
     action: спросить_руководителя

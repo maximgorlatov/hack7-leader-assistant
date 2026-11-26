@@ -202,12 +202,16 @@ def test_scheduler_uses_chat_timezone_and_sends_only_once(settings):
         await tick_chat(bot, settings, 123, 'p01', at)
         messages = [call.args for call in bot.send_message.await_args_list]
         assert any(chat == 123 and '<b>План на' in message for chat, message in messages)
-        choices = [
-            button.text for call in bot.send_message.await_args_list
+        buttons = [
+            button for call in bot.send_message.await_args_list
             if (markup := call.kwargs.get('reply_markup'))
             for row in markup.inline_keyboard for button in row
         ]
-        assert choices[:4] == ['Утвердить', 'Отклонить', 'Делегировать…', 'Поправить']
+        assert [button.text for button in buttons if button.callback_data.startswith('m:')][:4] == [
+            'Утвердить', 'Отклонить', 'Делегировать…', 'Поправить',
+        ]
+        assert any(button.callback_data.startswith('r:remind:') for button in buttons)
+        assert any(button.callback_data.startswith('s:reply:') for button in buttons)
         count = bot.send_message.await_count
         await tick_chat(bot, settings, 123, 'p01', at)
         assert bot.send_message.await_count == count
@@ -281,6 +285,7 @@ def test_yaml_profile_creation_edit_and_web_auth(settings):
             csrf = re.search(r'name="csrf" value="([a-f0-9]+)"', editor.text)[1]
             data = dict(id='pitch', name='<Новый руководитель>', timezone='Asia/Yekaterinburg',
                         style='Начинать с решения.', expense_limit_rub='4000', reminder_days='3',
+                        operations_assignee='Директор по ИТ',
                         goals='Цель 1\nЦель 2', vip_senders='vip@example.org', always_ask='календарь\nРиски',
                         minutes_per_email='3', minutes_per_meeting='40', minutes_per_protocol='20',
                         delegated_meetings_per_week='2', title_0='Фокус', start_0='10:00', end_0='11:00',
@@ -294,6 +299,7 @@ def test_yaml_profile_creation_edit_and_web_auth(settings):
             assert '1.33 ч' in page.text
             form = await client.get('/profiles/pitch/edit')
             assert 'vip@example.org' in form.text and 'Фокус' in form.text
+            assert 'name="operations_assignee" value="Директор по ИТ"' in form.text
             result = await client.post('/profiles/pitch/edit', data={**data, 'csrf': csrf, 'expense_limit_rub': '6500'})
             assert result.status_code == 303
 
@@ -303,6 +309,7 @@ def test_yaml_profile_creation_edit_and_web_auth(settings):
     assert pitch.expense_limit_rub == 6500 and pitch.goals == ('Цель 1', 'Цель 2')
     assert pitch.protected_slots[0].weekdays == (1, 3)
     assert pitch.time_assumptions.minutes_per_email == 3
+    assert pitch.operations_assignee == 'Директор по ИТ'
     assert profiles.get('p01').expense_limit_rub == 20000
     assert (settings.state / 'profiles' / 'pitch.yaml').is_file()
     service = Service(settings, 'pitch', clock=lambda: MORNING)

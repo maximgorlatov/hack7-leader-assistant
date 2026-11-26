@@ -21,6 +21,7 @@ rhythm:
 authority:
   expense_limit_rub: 5000
 reminder_days: 3
+operations_assignee: p06
 style: Нейтральный деловой тон. Начинать с решения, затем указывать владельца и срок.
 timezone: Europe/Moscow
 protected_categories: [стратегия, один на один]

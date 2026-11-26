@@ -20,6 +20,22 @@ from .profile import Profile
 CODEX_LIB = Path('/home/max/bin/codex_lib.py')
 CLAUDE_BIN = Path('/home/max/.local/bin/claude')
 CLAUDE_MODEL = 'claude-sonnet-5'
+TRIAGE_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'action': {'type': 'string', 'enum': list(Action)},
+        'reason': {'type': 'string'},
+        'route': {'type': ['string', 'null']},
+        'draft': {'type': 'string'},
+    },
+    'required': ['action', 'reason', 'route', 'draft'],
+    'additionalProperties': False,
+}
+
+
+@dataclass(frozen=True)
+class DraftProposal(Proposal):
+    draft: str = ''
 
 
 @dataclass(frozen=True)
@@ -95,7 +111,7 @@ class StubProvider:
         return set(re.findall(r'[^\W\d_]{3,}', normalize(f'{email.subject} {email.body}')))
 
 
-def build_prompt(request: TriageRequest) -> str:
+def build_prompt(request: TriageRequest, *, with_draft: bool = False) -> str:
     profile = request.profile
     context = {
         'profile': {
@@ -133,7 +149,12 @@ def build_prompt(request: TriageRequest) -> str:
         'при отсутствии достаточных оснований для любого разрешённого действия. '
         'Авто для календаря означает только тип обработки, перенос возможен после проверки '
         'защищённых блоков. Верни только JSON с ключами action, reason (одна короткая фраза), '
-        f'route (ключ для делегирования или null). Допустимые action: {actions}.\n'
+        f'route (ключ для делегирования или null). Допустимые action: {actions}.'
+        + (' Добавь draft — короткий готовый текст ответа или поручения, до 500 символов. '
+           'Для запроса решения предложи безопасный следующий шаг без согласия, обещания, '
+           'выдачи доступа или новых сроков. Упоминай только факты из данных. Если сведений мало, '
+           'попроси недостающие сведения. Для сводки или игнорирования дай краткую заметку.' if with_draft else '')
+        + '\n'
         + json.dumps(context, ensure_ascii=False)
     )
 
@@ -179,6 +200,9 @@ class ClaudeProvider:
         self.timeout = timeout
 
     def respond(self, prompt: str, *, system_prompt: str | None = None) -> str:
+        return self._run(prompt, system_prompt=system_prompt)
+
+    def _run(self, prompt: str, *, system_prompt: str | None = None, schema: dict | None = None) -> str:
         # The CLI uses the bot account's login. Keep application secrets out of the child process.
         env = {key: value for key, value in os.environ.items()
                if key in {'HOME', 'PATH', 'LANG', 'USER', 'LOGNAME', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
@@ -186,24 +210,37 @@ class ClaudeProvider:
         command = [self.binary, '-p', '--model', self.model, '--tools', '',
                    '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
                    '--setting-sources', '', '--disable-slash-commands', '--no-session-persistence',
-                   '--output-format', 'json']
+                   '--output-format', 'json', '--max-turns', '1']
         if system_prompt is not None:
-            command.extend(('--max-turns', '1', '--system-prompt', system_prompt))
+            command.extend(('--system-prompt', system_prompt))
+        if schema is not None:
+            command.extend(('--json-schema', json.dumps(schema, ensure_ascii=False)))
         try:
             with tempfile.TemporaryDirectory(prefix='assistant-claude-') as workspace:
                 result = subprocess.run(command, cwd=workspace, input=prompt, capture_output=True,
                                         encoding='utf-8', timeout=self.timeout, env=env)
             data = json.loads(result.stdout or '{}')
-            if result.returncode or data.get('is_error') or not isinstance(text := data.get('result'), str):
+            if result.returncode or data.get('is_error'):
                 raise ProviderError('Claude не вернул ответ')
-            if not text.strip():
+            if schema is not None:
+                structured = data.get('structured_output')
+                if not isinstance(structured, dict) or set(structured) != set(schema['required']):
+                    raise ProviderError('Claude не вернул ответ по схеме')
+                return json.dumps(structured, ensure_ascii=False)
+            text = data.get('result')
+            if not isinstance(text, str) or not text.strip():
                 raise ProviderError('Claude вернул пустой ответ')
             return text.strip()
         except (subprocess.SubprocessError, OSError, ValueError, AttributeError) as exc:
             raise ProviderError(f'Сбой Claude ({type(exc).__name__})') from exc
 
     def classify(self, request: TriageRequest) -> Proposal:
-        return _classify(self, request)
+        instructions, _, payload = build_prompt(request, with_draft=True).partition('\n')
+        try:
+            return parse_proposal(self._run(payload, system_prompt=instructions, schema=TRIAGE_SCHEMA),
+                                  require_draft=True)
+        except (TypeError, ValueError, KeyError, AttributeError) as exc:
+            raise ProviderError(f'Некорректный ответ Claude ({type(exc).__name__})') from exc
 
 
 def _classify(provider: ChatProvider, request: TriageRequest) -> Proposal:
@@ -227,10 +264,15 @@ def _claude(settings: dict) -> ClaudeProvider:
     return ClaudeProvider(settings.get('CLAUDE_BIN') or CLAUDE_BIN, model=settings.get('CLAUDE_MODEL') or CLAUDE_MODEL)
 
 
-def parse_proposal(response: str) -> Proposal:
+def parse_proposal(response: str, *, require_draft: bool = False) -> Proposal:
     response = response.strip()
     fenced = re.fullmatch(r'```(?:json)?\s*\n(.*?)\n?```', response, re.S | re.I)
     data = json.loads(fenced[1] if fenced else response)
+    if require_draft:
+        draft = data['draft']
+        if not isinstance(draft, str) or not 1 <= len(draft.strip()) <= 500:
+            raise ValueError('Нужен короткий черновик')
+        return DraftProposal(Action(data['action']), data['reason'], data['route'], draft.strip())
     return Proposal(Action(data['action']), data['reason'], data.get('route'))
 
 

@@ -15,7 +15,7 @@ from test_integrations import run_async
 from assistant.bot import TelegramUI, _scope, _typing, send_plan
 from assistant.chat import INSTRUCTIONS, answer_question, build_chat_prompt, format_telegram_answer
 from assistant.delivery import artifact_id, materialize, queue_mail
-from assistant.models import Email
+from assistant.models import Action, Email
 from assistant.providers import ClaudeProvider, ProviderError
 from assistant.service import ChatAction, Service
 from assistant.settings import Settings
@@ -200,6 +200,71 @@ def test_claude_provider_uses_isolated_headless_cli(monkeypatch, config, tmp_pat
     assert not list(tmp_path.glob('assistant-claude-*'))
 
 
+def test_claude_triage_validates_structured_fallback_and_skips_mandatory(monkeypatch, config):
+    calls = []
+    outcome = {'action': 'делегировать', 'reason': 'Нужна проверка деталей.',
+               'route': 'sales', 'draft': 'Проверьте, пожалуйста, детали анкеты.'}
+
+    def run(command, **kwargs):
+        calls.append(command)
+        assert command[:2] == ['/custom/claude', '-p']
+        assert command[command.index('--tools') + 1] == ''
+        assert command[command.index('--max-turns') + 1] == '1'
+        assert json.loads(command[command.index('--json-schema') + 1])['required'] == [
+            'action', 'reason', 'route', 'draft',
+        ]
+        assert json.loads(kwargs['input'])['email']['subject'] == 'Опрос сотрудников'
+        return subprocess.CompletedProcess(command, 0, json.dumps({'structured_output': outcome}))
+
+    monkeypatch.setattr('assistant.providers.subprocess.run', run)
+    provider = ClaudeProvider('/custom/claude')
+    service = Service(config, 'p01', clock=lambda: NOW, provider=provider)
+    email = message('probe', sender='p07@company.example', subject='Опрос сотрудников', body='Как назвать раздел?')
+    with service.database() as db:
+        triage = service._triage(db)
+        result = triage.classify(email)
+        assert (result.action, result.source, result.assignee.id, result.draft) == (
+            Action.DELEGATE, 'claude', 'p02', outcome['draft'],
+        )
+        assert triage.classify(replace(email, category='внешние обязательства')).source == 'mandatory'
+        assert len(calls) == 1
+        outcome.pop('draft')
+        assert triage.classify(email).source == 'provider_error'
+
+
+def test_proactive_actions_are_grounded_and_idempotent(config):
+    service = Service(config, 'p01', clock=lambda: NOW)
+    draft = service.stage_protocol(
+        'promises', '# Сверка прогноза\nИван Петров обещал сверить прогноз до 09.12.2026.',
+        NOW - timedelta(hours=1), ('p02@company.example',),
+    )
+    service.approve_protocol(draft.id, draft.revision)
+    preview = answer_question(service, 'Какие письма ждут решения, что на встречах и что я обещал?',
+                              (Model('Проверьте M013 и t005.'),))
+    assert 'Перераспределение бюджета Q1' in preview.text and 'Подписать договор' in preview.text
+    assert 'm013' not in preview.text.casefold() and 't005' not in preview.text
+    assert any('Вы обещали «сверить прогноз» к 09.12.2026' in item for item in preview.commitments)
+    assert len(preview.mail_offers) == 5
+    key, _, body = next(item for item in preview.mail_offers if 'бюджета Q1' in item[1])
+    reminder, text = next(item for item in preview.reminders if 'Облако Плюс' in item[1])
+    assert '11:00' in text and 'Сергей Морозов' in text
+    assert not artifacts(service, 'mail_reply') and not artifacts(service, 'meeting_reminder')
+    for _ in range(2):
+        service.confirm_mail_offer(key)
+        service.confirm_meeting_reminder(reminder)
+    mail, = artifacts(service, 'mail_reply')
+    assert BytesParser(policy=policy.default).parsebytes(mail['content']).get_content().strip() == body
+    target, = artifacts(service, 'meeting_reminder')
+    assert target['recipient'] == 'p05@company.example'
+    assert service.chat_snapshot('план')['day_plan']['commitments'][0]['title'].startswith('сверить прогноз')
+    plan, ids = service.plan()
+    assert any('Перераспределение бюджета' in email.subject for email, _ in plan.approvals)
+    assert plan.commitments[0].due.isoformat() == '2026-12-09'
+    service.resolve_mail(ids['m013'], 'reject')
+    with pytest.raises(ValueError, match='уже рассмотрено'):
+        service.confirm_mail_offer(key)
+
+
 def test_chat_reply_confirms_once_for_entire_group_and_uses_original_sender(config):
     service = Service(config, 'p01', clock=lambda: NOW)
     first = message('first')
@@ -279,8 +344,11 @@ def test_duplicate_decision_cards_and_batch_resolution(config):
     service = Service(config, 'p01', clock=lambda: NOW)
     bot = AsyncMock()
     run_async(send_plan(bot, 123, service))
-    cards = [call.args[1] for call in bot.send_message.await_args_list if call.kwargs.get('reply_markup')]
+    cards = [call.args[1] for call in bot.send_message.await_args_list
+             if (markup := call.kwargs.get('reply_markup'))
+             and any(button.callback_data.startswith('m:approve:') for row in markup.inline_keyboard for button in row)]
     assert len(cards) == 5
+    assert all('Предлагаемый ответ' in card for card in cards)
     assert sum('Перераспределение бюджета Q1 (3 одинаковых письма)' in card for card in cards) == 1
     assert 'Перераспределение бюджета Q1 (3 одинаковых письма)' in bot.send_message.await_args_list[0].args[1]
     initial, ids = service.plan()

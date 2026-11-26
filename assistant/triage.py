@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sqlite3
 from dataclasses import asdict, dataclass
@@ -15,12 +16,13 @@ from .models import (
     category_key, normalize, read_inbox,
 )
 from .profile import Profile, Rule, load_profile
-from .providers import ProviderError, TrainingExample, TriageProvider, TriageRequest, make_provider
+from .providers import DraftProposal, ProviderError, TrainingExample, TriageProvider, TriageRequest, make_provider
 
 MONEY = 'Денежные решения и бюджеты утверждает руководитель.'
 PEOPLE = 'Кадровые решения утверждает руководитель.'
 CUSTOMER = 'Обязательства перед клиентом утверждает руководитель.'
 MANAGEMENT = 'Переписка с вышестоящим руководством требует подтверждения.'
+EXTERNAL = 'Внешние выступления и обязательства требуют подтверждения руководителя.'
 
 REQUIRED_APPROVAL = {
     'деньги': MONEY,
@@ -37,16 +39,25 @@ REQUIRED_APPROVAL = {
     'обязательства_перед_клиентами': CUSTOMER,
     'руководство': MANAGEMENT,
     'письма_руководству': MANAGEMENT,
+    'внешнее_выступление': EXTERNAL,
+    'внешние_выступления': EXTERNAL,
+    'внешние_обязательства': EXTERNAL,
+    'внешние': EXTERNAL,
 }
 
 # Для писем без точной категории ловим явные формулировки, требующие решения.
 APPROVAL_SIGNALS = (
     (MONEY, re.compile(
-        r'\b(?:скидк\w*|закупк\w*|смет\w*|перераспредел\w* бюджет\w*)\b|'
-        r'\b(?:согласу\w*|утвер\w*|подтверд\w*)\b[^.!?]{0,45}\b(?:бюджет\w*|расход\w*|оплат\w*|платеж\w*|счет\w*)\b|'
-        r'\b(?:оплатить|перечислить)\b[^.!?]{0,55}(?:₽|рубл\w*|счет\w*|сумм\w*)'
+        r'\b(?:скидк\w*|закупк\w*|смет\w*|перераспредел\w* бюджет\w*|'
+        r'платн\w* (?:лицензи\w*|подписк\w*)|зарплат\w*|преми\w*)\b|'
+        r'\b(?:соглас\w*|утвер\w*|подтверд\w*)\b[^.!?]{0,45}\b(?:бюджет\w*|расход\w*|оплат\w*|платеж\w*|счет\w*)\b|'
+        r'\b(?:выдели\w*|нуж\w*|запрос\w*|увеличи\w*)\b[^.!?]{0,30}\b(?:бюджет\w*|расход\w*|финансировани\w*)\b|'
+        r'\b(?:купить|приобрести|оплат\w*|перечислить)\b'
     )),
-    (PEOPLE, re.compile(r'\b(?:оффер\w*|отпуск\w*|увольн\w*|найм\w*|нанят\w*|сокращение штата)\b')),
+    (PEOPLE, re.compile(
+        r'\b(?:оффер\w*|отпуск\w*|увольн\w*|найм\w*|сокращение штата|'
+        r'(?:нанять|принять|перевести|повысить) (?:на работу|сотрудник\w*|кандидат\w*)|кадров\w* решени\w*)\b'
+    )),
     (CUSTOMER, re.compile(
         r'\b(?:обязательств\w* (?:перед клиент\w*|клиент\w*)|(?:гарантиру|обеща)\w* клиент\w*|'
         r'подтвер[дж]\w*[^.!?]{0,45}(?:срок\w* (?:запуск\w*|поставк\w*|работ\w*)|запуск будет))\b'
@@ -55,11 +66,17 @@ APPROVAL_SIGNALS = (
         r'\b(?:письм\w* руководству|ответ\w* (?:руководству|коммерческому директору)|'
         r'(?:для|к) совет\w* директор\w*)\b'
     )),
+    (EXTERNAL, re.compile(
+        r'\b(?:внешн\w* обязательств\w*|(?:подписа\w*|заключи\w*|согласовать)\b[^.!?]{0,45}'
+        r'\b(?:договор\w*|контракт\w*))\b'
+    )),
 )
 CLIENT_APPROVAL = re.compile(
     r'\b(?:подтвер[дж]\w*|гарантиру\w*|обеща\w*|обязу\w*)\b[^.!?]{0,75}'
     r'\b(?:срок\w*|услови\w*|постав\w*|запуск\w*|внедр\w*|дат\w*|до \d{1,2})\b'
 )
+SPEAKER_INVITATION = re.compile(r'\b(?:приглаша\w*|приглашени\w*)[^.!?]{0,65}(?:спикер\w*|выступить)\b')
+INVITATION_DECLINE = re.compile(r'\bотклон\w* внешн\w* приглашени\w*\b')
 
 INTERNAL_ROLES = ('подчиненный', 'коллега')
 CUSTOMER_REQUEST_ROLES = ('клиент', *INTERNAL_ROLES)
@@ -67,6 +84,21 @@ UNTYPED_CATEGORIES = ('', 'входящие')
 DIGEST_REASON = 'Включить информацию в сводку и выделить риски и отклонения.'
 SALES_REASON = 'Передать запрос в продажи и отразить итог в сводке.'
 SERVICE_REASON = 'Передать разбор клиентскому сервису и отразить итог в сводке.'
+OPERATIONS_REASON = ('Передать внутренний запрос на подготовку. Выполнение — после необходимых '
+                     'согласований и проверки полномочий. Если требуется кадровое решение, дождаться его.')
+OPERATIONS_CATEGORIES = (
+    'доступ', 'доступы', 'пропуск', 'пропуска', 'техника', 'оборудование',
+    'учетная_запись', 'учетные_записи', 'учетки', 'настройки', 'ит_поддержка',
+)
+OPERATIONS_REQUEST = (
+    r'\b(?:нуж\w*|прошу|просим|можно|помоги\w*|выда\w*|предостав\w*|'
+    r'оформи\w*|настро(?:ить|йте|им)|созда\w*|подключ\w*|восстанов\w*|замени\w*|'
+    r'сброс\w*|разблокир\w*|открой\w*)\b'
+)
+OPERATIONS_RESOURCE = (
+    r'\b(?:доступ\w*|пропуск\w*|ноутбук\w*|компьютер\w*|монитор\w*|оборудовани\w*|'
+    r'техник\w*|учетн\w* запис\w*|учетк\w*|настройк\w*|парол\w*|принтер\w*|почтов\w* ящик\w*|vpn)\b'
+)
 
 # Правила по умолчанию применяются после настроек профиля и обязательных проверок.
 DEFAULT_ROUTING = (
@@ -87,6 +119,10 @@ DEFAULT_ROUTING = (
          patterns=(r'\b(?:кп|коммерческ\w* предложени\w*)\b',), route='sales'),
     Rule(Action.DELEGATE, SERVICE_REASON, categories=UNTYPED_CATEGORIES,
          sender_roles=CUSTOMER_REQUEST_ROLES, patterns=(r'\b(?:жалоб\w*|претензи\w*)\b',), route='service'),
+    Rule(Action.DELEGATE, OPERATIONS_REASON, categories=OPERATIONS_CATEGORIES,
+         sender_roles=INTERNAL_ROLES, route='access'),
+    Rule(Action.DELEGATE, OPERATIONS_REASON, sender_roles=INTERNAL_ROLES,
+         patterns=(rf'^(?=.*{OPERATIONS_REQUEST})(?=.*{OPERATIONS_RESOURCE})',), route='access'),
 )
 
 
@@ -103,6 +139,7 @@ class Decision:
     assignee: Person | None = None
     route: str | None = None
     expense_kopecks: int | None = None
+    draft: str | None = None
 
 
 class Triage:
@@ -117,8 +154,11 @@ class Triage:
         if self.mode == Mode.HYBRID and provider is None:
             raise ValueError('Для rules+llm нужен провайдер')
         self.examples = examples
+        selectors = profile.routes.copy()
+        if profile.operations_assignee is not None:
+            selectors['access'] = profile.operations_assignee
         self.routes = {}
-        for route, selector in profile.routes.items():
+        for route, selector in selectors.items():
             person = organization.resolve(selector)
             if person is not None:
                 self.routes[route] = person
@@ -142,7 +182,7 @@ class Triage:
         for reason, pattern in APPROVAL_SIGNALS:
             if reason != MONEY and pattern.search(text):
                 return reason
-        if normalize(sender_role) == 'клиент' and CLIENT_APPROVAL.search(text):
+        if CLIENT_APPROVAL.search(text) and (normalize(sender_role) == 'клиент' or re.search(r'\bклиент\w*\b', text)):
             return CUSTOMER
         for rule in self.profile.approval_rules:
             if rule.matches(email, sender_role):
@@ -151,6 +191,15 @@ class Triage:
             reason == MONEY and pattern.search(text) for reason, pattern in APPROVAL_SIGNALS
         )):
             return MONEY
+        speaker = SPEAKER_INVITATION.search(text) or (
+            category == 'приглашение' and re.search(r'\b(?:спикер\w*|выступить)\b', text)
+        )
+        if speaker:
+            can_decline = any(INVITATION_DECLINE.search(normalize(item))
+                              for item in self.profile.allowed_without_confirmation)
+            if not can_decline or not any(rule.action == Action.IGNORE and rule.matches(email, sender_role)
+                                          for rule in self.profile.routing_rules):
+                return EXTERNAL
         return None
 
     def _expense_amount(self, email: Email, role: str) -> int | None:
@@ -167,14 +216,15 @@ class Triage:
             raise ValueError('Некорректное действие')
         if not isinstance(proposal.reason, str) or not proposal.reason.strip():
             raise ValueError('Нужна текстовая причина')
+        draft = proposal.draft if isinstance(proposal, DraftProposal) else None
         if proposal.action == Action.DELEGATE:
             if not isinstance(proposal.route, str) or proposal.route not in self.routes:
                 raise ValueError('Для делегирования нужен однозначный маршрут по оргструктуре')
             return Decision(proposal.action, proposal.reason.strip(), source,
-                            self.routes[proposal.route], proposal.route)
+                            self.routes[proposal.route], proposal.route, draft=draft)
         if proposal.route is not None:
             raise ValueError('Маршрут допустим только для делегирования')
-        return Decision(proposal.action, proposal.reason.strip(), source)
+        return Decision(proposal.action, proposal.reason.strip(), source, draft=draft)
 
     def classify(self, email: Email) -> Decision:
         role = self.organization.sender_role(email, self.profile.id)
@@ -236,15 +286,15 @@ class Triage:
 def add_mode_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--mode', type=str.lower, choices=list(Mode),
                         help='По умолчанию rules-only. Параметр --provider включает rules+llm.')
-    parser.add_argument('--provider', choices=('stub', 'codex'),
-                        help='Провайдер rules+llm, по умолчанию stub. Codex обращается к удалённой модели.')
+    parser.add_argument('--provider', choices=('stub', 'codex', 'claude'),
+                        help='Провайдер rules+llm, по умолчанию stub.')
 
 
 def mode_and_provider(mode: Mode | None, provider: str | None) -> tuple[Mode, TriageProvider | None]:
     mode = Mode(mode) if mode is not None else (Mode.HYBRID if provider else Mode.RULES)
     if mode == Mode.RULES and provider:
         raise ValueError('--provider используется только с rules+llm')
-    return mode, make_provider(provider or 'stub') if mode == Mode.HYBRID else None
+    return mode, make_provider(provider or 'stub', os.environ) if mode == Mode.HYBRID else None
 
 
 def main() -> int:
@@ -284,6 +334,8 @@ def main() -> int:
     payload = asdict(decision)
     if decision.expense_kopecks is None:
         del payload['expense_kopecks']
+    if decision.draft is None:
+        del payload['draft']
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return int(decision.source == 'provider_error')
 

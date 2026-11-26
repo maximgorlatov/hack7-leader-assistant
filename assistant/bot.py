@@ -17,8 +17,10 @@ from telegram.ext import (
 )
 
 from .chat import answer_question
+from .delivery import ADDRESS
 from .mail_groups import copies_label
 from .morning import render_telegram_html
+from .proactive import reply_draft, reply_key
 from .providers import ChatProvider, chat_providers
 from .service import Draft, Service
 from .settings import Settings
@@ -70,17 +72,29 @@ async def _typing(bot: Bot, chat: int) -> None:
 
 async def send_plan(bot: Bot, chat: int, service: Service) -> None:
     plan, ids = await asyncio.to_thread(service.plan)
-    for part in render_telegram_html(plan):
-        await _send(bot, chat, part)
+    parts = render_telegram_html(plan)
+    reminder_buttons = [
+        [_button(f'Напомнить · {item.task_title[:40]}', f'r:remind:{item.key}:{_scope(service)}')]
+        for item in plan.meeting_reminders
+    ]
+    for index, part in enumerate(parts):
+        if index == len(parts) - 1 and reminder_buttons:
+            await _send(bot, chat, part, reply_markup=InlineKeyboardMarkup(reminder_buttons))
+        else:
+            await _send(bot, chat, part)
     for mail, decision in plan.approvals:
         key = f'{ids[mail.id]}:{_scope(service)}'
-        buttons = InlineKeyboardMarkup([
+        buttons = [
             [_button('Утвердить', f'm:approve:{key}'), _button('Отклонить', f'm:reject:{key}')],
             [_button('Делегировать…', f'm:delegate:{key}'), _button('Поправить', f'm:edit:{key}')],
-        ])
+        ]
+        draft = reply_draft(mail, decision)
+        if ADDRESS.fullmatch(mail.from_email):
+            buttons.insert(0, [_button('Отправить этот ответ', f's:reply:{reply_key(mail, draft)}:{_scope(service)}')])
         copies = copies_label(plan.approval_counts.get(mail.id, 1))
         await _text(bot, chat, f'{mail.id} · {mail.subject}{copies}\n{mail.from_name} · {mail.from_email}\n'
-                    f'{decision.reason}\n\n{mail.body}', markup=buttons)
+                    f'{decision.reason}\n\n{mail.body}\n\nПредлагаемый ответ\n{draft}',
+                    markup=InlineKeyboardMarkup(buttons))
 
 
 async def send_draft(bot: Bot, chat: int, service: Service, draft: Draft) -> None:
@@ -190,6 +204,14 @@ class TelegramUI:
             item, preview = reply.proposal
             keyboard = InlineKeyboardMarkup([[_button('Подтвердить', f'a:confirm:{item}:{_scope(service)}')]])
             await _text(bot, chat, preview, markup=keyboard)
+        if reply.commitments:
+            await _text(bot, chat, '\n'.join(reply.commitments))
+        for key, subject, draft in reply.mail_offers:
+            keyboard = InlineKeyboardMarkup([[_button('Отправить этот ответ', f's:reply:{key}:{_scope(service)}')]])
+            await _text(bot, chat, f'{subject}\n\n{draft}', markup=keyboard)
+        for key, preview in reply.reminders:
+            keyboard = InlineKeyboardMarkup([[_button('Напомнить', f'r:remind:{key}:{_scope(service)}')]])
+            await _text(bot, chat, preview, markup=keyboard)
 
     async def callback(self, update: Update, context: Context) -> None:
         query = update.callback_query
@@ -203,8 +225,13 @@ class TelegramUI:
         if scope != _scope(service):
             await _text(context.bot, chat, 'Кнопка относится к другому профилю или прогону.')
             return
-        item = int(key)
         try:
+            if kind in ('s', 'r'):
+                handler = service.confirm_mail_offer if kind == 's' else service.confirm_meeting_reminder
+                result = await asyncio.to_thread(handler, key)
+                await _text(context.bot, chat, result)
+                return
+            item = int(key)
             if kind == 'a':
                 result = await asyncio.to_thread(service.confirm_chat_action, item)
                 await query.edit_message_reply_markup(reply_markup=None)
@@ -330,7 +357,7 @@ def build_application(settings: Settings, transcribe: Transcribe | None = None) 
     app.add_handler(CommandHandler(['start', 'plan', 'metrics', 'protocol', 'profile', 'ask', 'reset'], ui.command))
     app.add_handler(CallbackQueryHandler(
         ui.callback, pattern=r'^(?:m:(?:approve|reject|delegate|edit):\d+|p:(?:approve|edit):\d+:\d+'
-                             r'|a:confirm:\d+):[0-9a-f]{10}$'))
+                             r'|a:confirm:\d+|(?:s:reply|r:remind):[0-9a-f]{24}):[0-9a-f]{10}$'))
     app.add_handler(MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.VOICE, ui.edit))
     app.add_error_handler(report_error)
     return app

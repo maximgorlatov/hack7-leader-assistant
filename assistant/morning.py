@@ -13,6 +13,8 @@ from .embeddings import HashEmbeddings
 from .mail_groups import copies_label, mail_key
 from .models import DATASET, DEFAULT_PROFILE, Action, Email, Organization, category_key, read_inbox
 from .profile import Profile, load_profile
+from .proactive import Commitment, MeetingReminder, commitments, meeting_reminders
+from .protocols import Protocol, read_protocols
 from .registry import Assignment, Registry
 from .tasks import TaskRecord, overdue_by_date, owned_open, read_tasks
 from .triage import Decision, Triage, add_mode_arguments, mode_and_provider
@@ -25,6 +27,7 @@ class Event:
     end: datetime
     categories: tuple[str, ...] = ()
     all_day: bool = False
+    attendees: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -46,6 +49,8 @@ class MorningPlan:
     recurring: tuple[Assignment, ...] = ()
     leader_tasks: tuple[TaskRecord, ...] = ()
     approval_counts: dict[str, int] = field(default_factory=dict)
+    commitments: tuple[Commitment, ...] = ()
+    meeting_reminders: tuple[MeetingReminder, ...] = ()
 
 
 def _ics_text(value: str) -> str:
@@ -71,11 +76,13 @@ def parse_calendar(raw: str, timezone: ZoneInfo) -> tuple[Event, ...]:
     raw = raw.replace('\r\n', '\n').replace('\r', '\n')
     events = []
     fields = None
+    attendees = []
     nested = 0
     for line in re.sub(r'\n[ \t]', '', raw).splitlines():
         key, _, value = line.partition(':')
         if line == 'BEGIN:VEVENT':
             fields = {}
+            attendees = []
         elif fields is None:
             continue
         elif line == 'END:VEVENT':
@@ -86,7 +93,7 @@ def parse_calendar(raw: str, timezone: ZoneInfo) -> tuple[Event, ...]:
                 categories = re.split(r'(?<!\\),', fields.get('CATEGORIES', ('', ''))[1])
                 events.append(Event(
                     _ics_text(fields.get('SUMMARY', ('', 'Встреча'))[1]), start, end,
-                    tuple(category_key(_ics_text(item)) for item in categories if item), all_day,
+                    tuple(category_key(_ics_text(item)) for item in categories if item), all_day, tuple(attendees),
                 ))
             fields = None
         elif key == 'BEGIN':
@@ -95,6 +102,12 @@ def parse_calendar(raw: str, timezone: ZoneInfo) -> tuple[Event, ...]:
             nested -= 1
         elif not nested:
             field = key.partition(';')[0]
+            if field == 'ATTENDEE':
+                attendee = value.removeprefix('mailto:').strip()
+                if attendee:
+                    attendees.append(_ics_text(attendee))
+                if name := re.search(r';CN=(?:"([^"]+)"|([^;]+))', key):
+                    attendees.append(_ics_text(name[1] or name[2]))
             if field == 'CATEGORIES' and field in fields:
                 value = fields[field][1] + ',' + value
             fields[field] = (key, value)
@@ -121,7 +134,8 @@ def pending_mail(inbox: list[Email], today: date, profile: Profile,
 
 def build_plan(today: date, profile: Profile, calendar: str | Path | None, tasks: str | Path | None,
                triaged: list[tuple[Email, Decision]], *, resolved: set[str] | None = None,
-               assignments: tuple[Assignment, ...] = (), extra_events: tuple[Event, ...] = ()) -> MorningPlan:
+               assignments: tuple[Assignment, ...] = (), extra_events: tuple[Event, ...] = (),
+               organization: Organization = Organization(()), protocols: tuple[Protocol, ...] = ()) -> MorningPlan:
     start = datetime.combine(today, time.min, profile.timezone)
     end = start + timedelta(days=1)
     events = read_calendar(calendar, profile.timezone) if calendar else ()
@@ -179,7 +193,9 @@ def build_plan(today: date, profile: Profile, calendar: str | Path | None, tasks
     return MorningPlan(today, profile.name, tuple(meetings),
                        tuple(sorted(protected, key=lambda event: event.start)), tuple(conflicts),
                        tuple(approvals), tuple(sorted(overdue, key=lambda task: task.due)),
-                       tuple(recurring), leader_tasks, counts)
+                       tuple(recurring), leader_tasks, counts,
+                       commitments(today, profile, assignments, protocols, snapshot),
+                       meeting_reminders(today, tuple(day_events), snapshot, assignments, organization))
 
 
 def render_telegram_html(plan: MorningPlan) -> tuple[str, ...]:
@@ -241,6 +257,10 @@ def render_telegram_html(plan: MorningPlan) -> tuple[str, ...]:
         f'{task.due:%d.%m} — {task.title} · {task.owner}' for task in plan.overdue
         if (task.title, task.owner, task.due) not in owned
     ])
+    if plan.commitments:
+        group('Ваши обещания по протоколам', [commitment.line() for commitment in plan.commitments])
+    if plan.meeting_reminders:
+        group('Что уточнить перед встречами', [reminder.line() for reminder in plan.meeting_reminders])
     messages.append('\n'.join(current))
     return tuple(messages)
 
@@ -254,16 +274,17 @@ def main() -> int:
     parser.add_argument('--corrections', type=Path)
     parser.add_argument('--resolved', action='append', default=[], metavar='EMAIL_ID')
     parser.add_argument('--registry', type=Path, help='SQLite-реестр утверждённых поручений')
+    parser.add_argument('--protocols', type=Path, help='Архив протоколов')
     args = parser.parse_args()
     try:
         mode, provider = mode_and_provider(args.mode, args.provider)
     except ValueError as exc:
         parser.error(str(exc))
     profile = load_profile(args.profile)
+    organization = Organization.load(args.dataset / 'org_structure.csv')
     inbox = pending_mail(read_inbox(args.dataset / 'inbox.csv'), args.today, profile, set(args.resolved))
     with Corrections(args.corrections or ':memory:') as corrections:
-        triage = Triage(profile, Organization.load(args.dataset / 'org_structure.csv'),
-                        provider, corrections, mode=mode)
+        triage = Triage(profile, organization, provider, corrections, mode=mode)
         triaged = [(email, triage.classify(email)) for email in inbox]
     assignments = ()
     if args.registry is not None:
@@ -272,7 +293,8 @@ def main() -> int:
         with Registry(args.registry, profile, HashEmbeddings()) as registry:
             assignments = registry.assignments(args.today)
     plan = build_plan(args.today, profile, args.dataset / 'calendar.ics', args.dataset / 'tasks.csv',
-                      triaged, assignments=assignments)
+                      triaged, assignments=assignments, organization=organization,
+                      protocols=tuple(read_protocols(args.protocols)) if args.protocols else ())
     print('\n\n'.join(render_telegram_html(plan)))
     return int(any(decision.source == 'provider_error' for _, decision in triaged))
 

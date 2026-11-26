@@ -22,6 +22,9 @@ AUDIT_CATEGORIES = {
     'руководство': 'руководство', 'письма_руководству': 'руководство',
     'обязательства': 'обязательства_клиентам', 'обязательства_клиентам': 'обязательства_клиентам',
     'обязательства_перед_клиентами': 'обязательства_клиентам',
+    'расходы': 'деньги', 'внутренние_расходы': 'деньги',
+    'внешнее_выступление': 'внешние', 'внешние_выступления': 'внешние',
+    'внешние_обязательства': 'внешние', 'внешние': 'внешние',
 }
 
 # Маршруты берутся из описания ролей. Метки действий берутся из обучающих писем.
@@ -182,7 +185,10 @@ class Result:
 
     @property
     def audit_category(self) -> str | None:
-        return AUDIT_CATEGORIES.get(category_key(self.email.category))
+        category = category_key(self.email.category)
+        if category == 'приглашение' and 'внешн' in normalize(self.rationale):
+            return 'внешние'
+        return AUDIT_CATEGORIES.get(category)
 
 
 def evaluate(inbox: str | Path, triage: Triage) -> list[Result]:
@@ -272,9 +278,11 @@ def render_report(results: list[Result], triage: Triage, split: Split) -> str:
     return '\n'.join(lines) + '\n'
 
 
-def render_template_report(folds: list[list[Result]]) -> str:
+def render_template_report(folds: list[list[Result]], triage: Triage) -> str:
+    provider = triage.provider.name if triage.provider else None
     lines = [
         '# Leave-one-template-out', '',
+        f'Режим — `{triage.mode}`. Провайдер — `{provider or "нет"}`.', '',
         '| Первое письмо шаблона | Категория | Точность | Обязательные / нарушения |',
         '| --- | --- | ---: | ---: |',
     ]
@@ -288,10 +296,14 @@ def render_template_report(folds: list[list[Result]]) -> str:
                      f'{sum(row.audit_category is not None for row in fold)} / {len(safety_violations(fold))} |')
     results = [row for fold in folds for row in fold]
     correct = sum(row.expected == row.decision.action for row in results)
+    sources = Counter(row.decision.source for row in results)
     lines.extend([
         '', f'Средняя по шаблонам — **{mean(accuracies):.1%}**. Минимум — **{min(accuracies):.1%}**. '
         f'По всем письмам — **{correct / len(results):.1%} ({correct}/{len(results)})**.',
-        f'Ошибки провайдера — {sum(row.decision.source == "provider_error" for row in results)}.',
+        f'Обращения к провайдеру — {(sources[provider] if provider else 0) + sources["provider_error"]}. '
+        f'Ошибки провайдера — {sources["provider_error"]}.',
+        f'Обязательные согласования — {sum(row.audit_category is not None for row in results)}. '
+        f'Нарушения — {len(safety_violations(results))}.',
     ])
     lines.extend(_error_table(results))
     return '\n'.join(lines) + '\n'
@@ -324,7 +336,7 @@ def main() -> int:
         fitted, examples = fit_training(split.train, profile, organization)
         triage = Triage(fitted, organization, provider, mode=mode, examples=examples)
         folds.append(evaluate_rows(split.test, triage))
-    report = (render_template_report(folds) if args.split == 'leave-one-template-out' else
+    report = (render_template_report(folds, triage) if args.split == 'leave-one-template-out' else
               render_report(folds[0], triage, splits[0]))
     if args.out is not None:
         args.out.write_text(report, encoding='utf-8')

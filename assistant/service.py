@@ -21,8 +21,9 @@ from .metrics import closure_stats
 from .models import Action, Email, Organization, Person, Proposal, normalize, read_inbox
 from .morning import Event, MorningPlan, build_plan, parse_calendar
 from .profile_store import Profiles
+from .proactive import reply_draft, reply_key
 from .protocol_edit import apply_rules, followups, revised
-from .protocols import Mention, Protocol, parse_protocol
+from .protocols import Mention, Protocol, parse_protocol, read_protocols
 from .providers import TriageProvider, make_provider
 from .registry import Registry
 from .settings import Settings, checked_id
@@ -136,6 +137,7 @@ class ChatAction:
     route: str = ''
     body: str = ''
     due: str = ''
+    key: str = ''
 
 
 class Service:
@@ -174,6 +176,11 @@ class Service:
     def inbox(self) -> list[Email]:
         source = self.dataset / 'inbox.csv'
         return read_inbox(source) if source.is_file() else []
+
+    def _protocol_archive(self) -> Path:
+        if self.profile.id == self.settings.dataset_profile:
+            return Path(self.settings.env().get('ASSISTANT_PROTOCOLS') or self.dataset.parent / 'protocols')
+        return self.dataset / 'protocols'
 
     def _triage(self, db: sqlite3.Connection, *, with_provider: bool = False) -> Triage:
         provider = self.provider
@@ -334,38 +341,44 @@ class Service:
         snapshot = self.dataset / 'tasks.csv'
         extra = tuple(event for (content,) in db.execute("SELECT content FROM artifacts WHERE kind='followup'")
                       for event in parse_calendar(content.decode('utf-8-sig'), self.profile.timezone))
+        archive = self._protocol_archive()
         return build_plan(today, self.profile, calendar if calendar.is_file() else None,
                           snapshot if snapshot.is_file() else None, triaged,
-                          assignments=assignments, extra_events=extra)
+                          assignments=assignments, extra_events=extra, organization=self.organization(),
+                          protocols=tuple(read_protocols(archive)) if archive.is_dir() else ())
 
-    def chat_snapshot(self, question: str) -> dict:
-        today = self.today()
+    def _mail_for_chat(self, db: sqlite3.Connection, today: date, triage: Triage):
         cutoff = (datetime.combine(today, self.profile.morning_at, self.profile.timezone)
                   if self.settings.demo else self.clock())
         end_of_day = datetime.combine(today, time.max, self.profile.timezone)
+        stored = {row['source_id']: row for row in db.execute('SELECT * FROM mail_items ORDER BY id')}
+        emails = {email.id: email for email in self.inbox()}
+        emails.update((row['source_id'], _email(row)) for row in stored.values())
+        groups = {}
+        for email in emails.values():
+            received = email.received.replace(tzinfo=email.received.tzinfo or self.profile.timezone)
+            if received <= cutoff or (self.settings.demo and email.id in stored and received <= end_of_day):
+                groups.setdefault(mail_key(email), []).append(email)
+        for group in groups.values():
+            records = [(email, stored.get(email.id)) for email in group]
+            finished = next((row for _, row in records if row is not None and row['resolution']), None)
+            candidates = [(email, row, _decision(row) if row is not None else triage.classify(email))
+                          for email, row in records]
+            email, row, decision = max(candidates, key=lambda item: (_decision_priority(item[2]),
+                                                                       item[1] is not None))
+            yield email, row, decision, group, finished
+
+    def chat_snapshot(self, question: str) -> dict:
+        today = self.today()
         with self.registry() as registry:
-            assignments = tuple(item for item in registry.assignments(today) if item.active)
+            assignments = registry.assignments(today)
         with self.database() as db:
-            rows = db.execute('SELECT * FROM mail_items ORDER BY id').fetchall()
-            stored = {row['source_id']: row for row in rows}
-            emails = {email.id: email for email in self.inbox()}
-            emails.update((row['source_id'], _email(row)) for row in rows)
             triage = self._triage(db)
-            groups = {}
-            for email in emails.values():
-                received = email.received.replace(tzinfo=email.received.tzinfo or self.profile.timezone)
-                if received <= cutoff or (self.settings.demo and email.id in stored and received <= end_of_day):
-                    groups.setdefault(mail_key(email), []).append(email)
             mail = []
             triaged = []
-            for group in groups.values():
-                records = [(email, stored.get(email.id)) for email in group]
-                finished = next((row for _, row in records if row is not None and row['resolution']), None)
-                candidates = [(email, row, _decision(row) if row is not None else triage.classify(email))
-                              for email, row in records]
-                email, row, decision = max(candidates, key=lambda item: (_decision_priority(item[2]),
-                                                                           item[1] is not None))
+            for email, row, decision, group, finished in self._mail_for_chat(db, today, triage):
                 pending = finished is None and decision.action == Action.ASK
+                draft = reply_draft(email, decision) if pending else decision.draft
                 mail.append({
                     'id': email.id, 'received': email.received.isoformat(),
                     **({'copies': [item.id for item in group]} if len(group) > 1 else {}),
@@ -373,6 +386,9 @@ class Service:
                     'body': _chat_excerpt(' '.join(email.body.split()), 300), 'pending': pending,
                     'processed': row is not None,
                     'decision': decision.action, 'reason': decision.reason,
+                    **({'draft': draft} if draft else {}),
+                    **({'reply_key': reply_key(email, draft)} if pending and ADDRESS.fullmatch(email.from_email)
+                       else {}),
                     **({'resolution': finished['resolution']} if finished is not None else {}),
                     **({'assignee': decision.assignee.name} if decision.assignee else {}),
                     'can_delegate': pending and row is not None,
@@ -388,9 +404,7 @@ class Service:
                 'SELECT role, body FROM (SELECT id, role, body FROM conversation ORDER BY id DESC LIMIT 10) ORDER BY id'
             )]
             routes = triage.routes
-        archive = self.dataset / 'protocols'
-        if self.profile.id == self.settings.dataset_profile:
-            archive = Path(self.settings.env().get('ASSISTANT_PROTOCOLS') or self.dataset.parent / 'protocols')
+        archive = self._protocol_archive()
         local_sources = tuple(source for row in approved for source in
                               protocol_sources(f'telegram/protocol-{row["id"]}.txt', row['body'], row['meeting_day']))
         with Memory(self.directory / 'chat-memory.sqlite3', HashEmbeddings()) as memory:
@@ -414,19 +428,69 @@ class Service:
                 **{key: [_chat_event(event) for event in getattr(plan, key)] for key in ('meetings', 'protected')},
                 'conflicts': [{'protected': block.title, 'meeting': event.title, 'start': event.start}
                               for block, event in plan.conflicts],
+                'commitments': [{'title': item.title, 'due': item.due, 'overdue': item.due < today,
+                                 'promised': item.promised, 'source': _chat_source(item.source), 'reminder': item.line()}
+                                for item in plan.commitments],
+                'meeting_reminders': [
+                    {'key': item.key, 'meeting': _chat_event(item.event), 'task': item.task_title,
+                     'owner': item.owner, 'due': item.due, 'basis': item.basis} for item in plan.meeting_reminders
+                    if self.settings.demo or item.event.start >= self.clock()
+                ],
             },
             'mail': mail, 'tasks': [{'id': task.id, 'title': task.title, 'owner': task.owner,
                                      'due': task.due, 'overdue': task.overdue_by_date(today)}
                                     for task in snapshot if task.active],
             'assignments': [{'id': task.id, 'title': task.title, 'owner': people.get(task.owner, task.owner),
                              'deadline': task.deadline, 'overdue': task.overdue(today),
-                             'source': _chat_source(task.mentions[-1].source)} for task in assignments],
+                             'source': _chat_source(task.mentions[-1].source)} for task in assignments if task.active],
             'protocols': [{**_chat_source(hit.source), 'fragment': hit.source.fragment}
                           for hit in hits if hit.score > 0],
             'history': history,
             'people': people,
             'routes': {key: person.id for key, person in routes.items()},
         }
+
+    def confirm_mail_offer(self, key: str) -> str:
+        with self.database() as db:
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                triage = self._triage(db)
+                for email, _, decision, _, finished in self._mail_for_chat(db, self.today(), triage):
+                    if finished is not None or decision.action != Action.ASK or not ADDRESS.fullmatch(email.from_email):
+                        continue
+                    draft = reply_draft(email, decision)
+                    if reply_key(email, draft) != key:
+                        continue
+                    queue_key = f'mail-offer:{reply_key(email, "")}'
+                    if not db.execute('SELECT 1 FROM artifacts WHERE key=?', (queue_key,)).fetchone():
+                        queue_mail(db, queue_key, 'mail_reply', (email.from_email,), f'Re: {email.subject}',
+                                   draft, self.clock())
+                        self._event(db, 'mail_reply', f'Промежуточный ответ подтверждён · {email.subject}')
+                    break
+                else:
+                    raise ValueError('Черновик изменился или письмо уже рассмотрено. Обновите план.')
+            materialize(db, self.directory)
+        return 'Ответ поставлен в локальную очередь Outlook. Решение по запросу остаётся за вами.'
+
+    def confirm_meeting_reminder(self, key: str) -> str:
+        today = self.today()
+        with self.database() as db, Registry(db, self.profile, HashEmbeddings()) as registry:
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                plan = self._build_plan(today, db, [], registry.assignments(today))
+                reminder = next((item for item in plan.meeting_reminders if item.key == key), None)
+                if reminder is None or (not self.settings.demo and reminder.event.start < self.clock()):
+                    raise ValueError('Напоминание уже не актуально. Обновите план.')
+                address = self._address(reminder.owner, self.organization())
+                if address is None:
+                    raise ValueError('Для напоминания нужен адрес исполнителя в оргструктуре.')
+                queue_mail(db, f'meeting-reminder:{key}', 'meeting_reminder', (address,),
+                           f'Напоминание · {reminder.task_title}',
+                           f'К встрече «{reminder.event.title}» в {reminder.event.start:%H:%M} сообщите, пожалуйста, '
+                           f'статус задачи «{reminder.task_title}». Срок по задаче — {reminder.due:%d.%m.%Y}.',
+                           self.clock())
+            materialize(db, self.directory)
+        return f'Напоминание для {reminder.owner} поставлено в локальную очередь Outlook.'
 
     def _chat_mail(self, db: sqlite3.Connection, source_id: str) -> sqlite3.Row:
         row = db.execute('SELECT * FROM mail_items WHERE source_id=?', (source_id,)).fetchone()

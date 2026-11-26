@@ -18,6 +18,12 @@ _ACTION = re.compile(r'^\*{0,2}(?:задача|поручение)\s*:\*{0,2}\s*
 _FIELD = re.compile(r'(?:^|;\s*)\*{0,2}(исполнитель|ответственный|срок)\s*:\*{0,2}\s*([^;]+)', re.I)
 _OWNER_PREFIX = re.compile(r'^([^:;]{1,65}?)\s*:\s+(.+)')
 _NAME = r'[А-ЯЁ][а-яё-]+'
+_PROMISE = re.compile(rf'^({_NAME}(?: {_NAME}){{1,2}}|p\d+)\s+(?:по)?обещал[аи]?\s+(.+)')
+_PROMISE_DEADLINE = re.compile(
+    rf'\s+(?:до|к|не позднее)\s+(?:\d{{4}}-\d\d-\d\d|\d{{1,2}}\.\d\d(?:\.\d{{4}})?|'
+    rf'\d{{1,2}} (?:{_MONTH_PATTERN})(?: \d{{4}})?|конца месяца)[.!]?$',
+    re.I,
+)
 _DATIVE = r'(?![А-ЯЁ][а-яё-]*ски\b)[А-ЯЁ][а-яё-]*(?:у|ю|е|и)'
 _DATIVE_ACTION = re.compile(
     rf'^({_DATIVE}(?: {_DATIVE})?(?: и {_DATIVE}(?: {_DATIVE})?)?)\s+([а-яё-]+ть(?:ся)?\b.*)'
@@ -98,15 +104,19 @@ def known_owner(owner: str | None) -> bool:
 
 
 def _mention(line: str, section: str, source: Source, day: date | None) -> Mention | None:
-    if OPEN_SECTION.search(section) or not (bullet := BULLET.match(line)):
+    if OPEN_SECTION.search(section):
         return None
-    text = bullet[1].strip()
+    bullet = BULLET.match(line)
+    text = (bullet[1] if bullet else line).strip()
     check = CHECKBOX.match(text)
+    promise = _PROMISE.match(check[2].strip() if check else text)
+    if not bullet and not promise:
+        return None
     if check:
         text = check[2].strip()
     elif action := _ACTION.match(text):
         text = action[1].strip()
-    elif not TASK_SECTION.search(section):
+    elif not promise and not TASK_SECTION.search(section):
         return None
     if not text or text.startswith('['):
         return None
@@ -118,9 +128,11 @@ def _mention(line: str, section: str, source: Source, day: date | None) -> Menti
         prefix = _OWNER_PREFIX.match(text)
         if prefix and (prefix[1][0].isupper() or re.fullmatch(r'p\d+', prefix[1])):
             owner, text = prefix.groups()
-        elif named := (_DATIVE_ACTION.match(text) or _NAMED_ACTION.match(text)):
+        elif named := (_PROMISE.match(text) or _DATIVE_ACTION.match(text) or _NAMED_ACTION.match(text)):
             owner, text = named.groups()
     due, note = _due(text, fields.get('срок'), day)
+    if promise and due:
+        text = _PROMISE_DEADLINE.sub('', text)
     if not text:
         return None
     return Mention(text, owner.strip() if owner else None, due, note, bool(check and check[1] != ' '), source)
