@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "profile_id": "p01",
+  "morning_date": "2026-12-08",
+  "morning_at": "08:30",
+  "timezone": "Europe/Moscow",
+  "unread_mail": {
+    "before": 80,
+    "after": 40,
+    "actions": {
+      "спросить_руководителя": 40,
+      "делегировать": 9,
+      "авто": 5,
+      "в_сводку": 18,
+      "игнорировать": 8
+    },
+    "basis": "Сценарий разбора inbox.csv. Все входные письма считаются непрочитанными. После обработки остаются письма, по которым нужно решение руководителя."
+  },
+  "morning_open_questions": {
+    "before": 12,
+    "after": 4,
+    "goal": {
+      "min": 3,
+      "max": 4
+    },
+    "leader_owned_ids": [
+      "t011",
+      "t012"
+    ],
+    "team_overdue_ids": [
+      "t003",
+      "t005"
+    ],
+    "mail_decision_messages": 9,
+    "mail_decision_topics": 5,
+    "with_mail_topics": 9,
+    "basis": "Срез tasks.csv. До — все открытые задачи команды. После — задачи руководителя и просроченные по дате задачи команды. Решения по письмам подсчитаны отдельно."
+  },
+  "first_meeting_closure": {
+    "before": {
+      "tasks": 44,
+      "recurring_tasks": 0,
+      "closed": 0,
+      "closed_first": 0,
+      "percent": null
+    },
+    "after": null,
+    "basis": "Протоколы заказчика · доля измеряется по явным закрытиям. Выгрузка не содержит истории после внедрения."
+  }
+}
