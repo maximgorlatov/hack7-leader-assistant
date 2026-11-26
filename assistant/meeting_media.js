@@ -68,24 +68,35 @@
     }
 
     function draw(portraits, waveform) {
-        let frame = 0;
-        if (analyser) {
+        // Плавный рот: уровень сглаживается (быстрее открывается, медленнее закрывается),
+        // соседние кадры закрыт → приоткрыт → открыт смешиваются по прозрачности.
+        let target = 0;
+        if (analyser && playing) {
             analyser.getFloatTimeDomainData(waveform);
-            const rms = Math.sqrt(waveform.reduce((sum, value) => sum + value * value, 0) / waveform.length);
-            mouthLevel = playing ? 0.35 * mouthLevel + 0.65 * rms : 0;
-            frame = mouthLevel > 0.15 ? 3 : mouthLevel > 0.075 ? 2 : mouthLevel > 0.025 ? 1 : 0;
+            target = Math.sqrt(waveform.reduce((sum, value) => sum + value * value, 0) / waveform.length);
         }
+        mouthLevel += (target - mouthLevel) * (target > mouthLevel ? 0.3 : 0.12);
+        const t = Math.min(1.6, Math.max(0, (mouthLevel - 0.012) / 0.085));
+        const steps = [0, 1, 3];
+        const base = Math.floor(t);
+        const mix = t - base;
         const now = performance.now();
-        if (!frame && now >= nextBlink && now < nextBlink + 145) frame = 4;
+        const blink = t < 0.15 && now >= nextBlink && now < nextBlink + 145;
         if (now >= nextBlink + 145) nextBlink = now + 2900 + 1600 * Math.random();
         paint.fillStyle = "#202936";
         paint.fillRect(0, 0, canvas.width, canvas.height);
-        paint.drawImage(portraits[frame], 140, 0, 360, 360);
+        paint.globalAlpha = 1;
+        paint.drawImage(portraits[blink ? 4 : steps[base]], 140, 0, 360, 360);
+        if (!blink && mix > 0.02 && base + 1 < steps.length) {
+            paint.globalAlpha = mix;
+            paint.drawImage(portraits[steps[base + 1]], 140, 0, 360, 360);
+            paint.globalAlpha = 1;
+        }
         paint.fillStyle = "#132033";
         paint.fillRect(18, 310, 170, 34);
         paint.fillStyle = "#fff";
         paint.font = "bold 16px system-ui, sans-serif";
-        paint.fillText("ИИ-помощник", 30, 332);
+        paint.fillText("ИИ-агент", 30, 332);
     }
 
     async function startVideo() {

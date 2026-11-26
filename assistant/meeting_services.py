@@ -192,16 +192,48 @@ class Voice:
         if self.piper_model is not None:
             audio = self._piper(text)
         else:
-            audio = self._gemini(text)
+            import hashlib
+            # Один постоянный голос — Яндекс SpeechKit (Максим 26.11: голос не должен меняться).
+            cache = Path('meeting-output/tts_cache_yandex125') / (hashlib.sha256(text.encode()).hexdigest()[:24] + '.wav')
+            if cache.is_file():
+                audio = cache.read_bytes()
+            else:
+                last = None
+                for attempt in range(3):
+                    try:
+                        audio = self._speechkit(text)
+                        break
+                    except Exception as exc:  # noqa: BLE001 — повтор того же голоса
+                        last = exc
+                        print(f'TTS SpeechKit: повтор {attempt + 1} ({type(exc).__name__})', flush=True)
+                        time.sleep(2 * (attempt + 1))
+                else:
+                    raise RuntimeError(f'SpeechKit недоступен: {last}')
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                cache.write_bytes(audio)
         with wave.open(io.BytesIO(audio), 'rb') as wav:
             duration = wav.getnframes() / wav.getframerate()
         elapsed = time.monotonic() - start
         print(f'TTS {self.name}: синтез {elapsed:.3f} с, аудио {duration:.2f} с', flush=True)
         return audio
 
+    @staticmethod
+    def _speechkit(text: str) -> bytes:
+        import subprocess
+        mp3 = subprocess.run(['sudo', '-n', '-u', 'dev', 'python3', '/usr/local/lib/jarvis_call/tts.py'],
+                             input=text.encode(), capture_output=True, timeout=30, check=True).stdout
+        if not mp3:
+            raise RuntimeError('SpeechKit не вернул аудио')
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'voice.wav'
+            subprocess.run(['ffmpeg', '-v', 'error', '-i', 'pipe:0', '-filter:a', 'atempo=0.8333', '-ac', '1', '-ar', str(SAMPLE_RATE),
+                            '-c:a', 'pcm_s16le', str(out)], input=mp3, capture_output=True, timeout=30, check=True)
+            return out.read_bytes()
+
     @property
     def name(self) -> str:
-        return 'Piper' if self.piper_model is not None else 'Gemini Iapetus'
+        return 'Piper' if self.piper_model is not None else 'Yandex SpeechKit'
 
     def _piper(self, text: str) -> bytes:
         if self.piper is None:
