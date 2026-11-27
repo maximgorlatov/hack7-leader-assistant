@@ -5,6 +5,7 @@ import asyncio
 import os
 import hashlib
 import logging
+import imaplib
 import re
 import sqlite3
 from collections import Counter
@@ -394,11 +395,14 @@ async def send_draft(bot: Bot, chat: Target, service: Service, draft: Draft, *, 
         row = [_button('🔁 Повторить отправку', f'p:approve:{key}')]
     if draft.leader_absent:
         row.append(meeting_assignment_telegram.protocol_button(draft.id, draft.revision, _scope(service)))
+    rows = [row] if row else []
+    if draft.leader_absent:
+        rows.insert(0, [meeting_assignment_telegram.quick_button(draft.id, draft.revision, _scope(service))])
     pages = telegram_html_pages([*title.splitlines(), '', *_protocol_lines(draft.body)])
     for index, part in enumerate(pages):
         last = index == len(pages) - 1
         message = await _send(bot, chat, part, parse_mode=ParseMode.HTML,
-                              reply_markup=InlineKeyboardMarkup([row]) if row and last else None)
+                              reply_markup=InlineKeyboardMarkup(rows) if rows and last else None)
         if draft.leader_absent and message:
             chat_id, thread = (chat.chat_id, chat.thread_id) if isinstance(chat, Destination) else (chat, 0)
             await asyncio.to_thread(MeetingAssignments(service).protocol_message, chat_id, thread,
@@ -966,7 +970,8 @@ class TelegramUI:
                 markup = None
                 if result.startswith('Протокол утверждён. Для отправки поручений'):
                     button = meeting_assignment_telegram.protocol_button(item, int(version[0]), scope)
-                    markup = InlineKeyboardMarkup([[button]])
+                    quick = meeting_assignment_telegram.quick_button(item, int(version[0]), scope)
+                    markup = InlineKeyboardMarkup([[quick], [button]])
                 await query.edit_message_reply_markup(reply_markup=markup)
                 await _text(context.bot, chat, result)
         except ValueError as exc:
@@ -1121,8 +1126,21 @@ class TelegramUI:
             await paint()
             if operation == 'approve' and not card.response.draft and card.response.finished:
                 await self._demo_followup(context.bot, chat, service, card)
+                if service.demo_mail_enabled():
+                    asyncio.create_task(self._demo_seen(service, card.mail.subject))
         else:
             await paint()
+
+    async def _demo_seen(self, service: Service, subject: str) -> None:
+        # Отвеченное письмо и копия ответа (приходит через несколько секунд) — прочитанные в ящике Ивана.
+        from .demo_seen import mark_answered_seen
+
+        for delay in (2, 10, 25):
+            await asyncio.sleep(delay)
+            try:
+                await asyncio.to_thread(mark_answered_seen, service.settings.env(), subject)
+            except (OSError, imaplib.IMAP4.error) as exc:
+                LOG.warning('demo seen failed: %s', exc)
 
     async def _demo_followup(self, bot: Bot, chat: Target, service: Service, card: MailCard) -> None:
         # Обещание из ответа клиенту («я ему сейчас напишу») агент выполняет сам, сразу после «Отправить».

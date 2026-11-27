@@ -20,7 +20,7 @@ from .topics import Destination, Event, Workspace
 
 LOG = logging.getLogger(__name__)
 _LOCKS: dict[tuple, asyncio.Lock] = {}
-_CALLBACK = re.compile(r'^v:(open|edit|send):(\d+):(\d+):([0-9a-f]{10})$')
+_CALLBACK = re.compile(r'^v:(open|auto|edit|send):(\d+):(\d+):([0-9a-f]{10})$')
 _TOKEN = re.compile(r'^voice_([a-zA-Z0-9_-]{24})$')
 
 
@@ -30,6 +30,10 @@ def _markup(*buttons):
 
 def protocol_button(item: int, revision: int, scope: str) -> InlineKeyboardButton:
     return InlineKeyboardButton('Раздать поручения', callback_data=f'v:open:{item}:{revision}:{scope}')
+
+
+def quick_button(item: int, revision: int, scope: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton('⚡ Раздать в Телеграм + в календарь', callback_data=f'v:auto:{item}:{revision}:{scope}')
 
 
 def _lock(service: Service) -> asyncio.Lock:
@@ -230,6 +234,13 @@ class TelegramMeetingAssignments:
                     await query.edit_message_reply_markup(reply_markup=None)
                 await asyncio.to_thread(service.flush_demo_mail)
                 await drain(context.bot, service, workspace=workspace, protocol=item)
+            elif operation == 'auto':
+                text = await asyncio.to_thread(flow.quick_order, item, revision)
+                plan = await asyncio.to_thread(flow.save, item, revision, text)
+                markup = _markup(('✅ Отправить всё', f'v:send:{item}:{plan.revision}:{scope}'),
+                                 ('✏️ Поправить', f'v:edit:{item}:{plan.revision}:{scope}'))
+                context.chat_data.pop(key, None)
+                await _plain(context.bot, chat, plan.render(service.profile.name), markup=markup)
             else:
                 if operation == 'edit':
                     plan = await asyncio.to_thread(flow.plan, item, revision)

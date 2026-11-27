@@ -242,6 +242,33 @@ class MeetingAssignments:
                         f'{person.id}@company.example', '', task, '')
         return triage._needs_approval(message, role)
 
+    def quick_order(self, protocol: int, revision: int) -> str:
+        # Одна кнопка на итоге встречи: поручения из протокола + следующая встреча, без диктовки.
+        with self.service.database() as db:
+            self._schema(db)
+            body = self._draft(db, protocol, revision)['body']
+        orders, section = [], ''
+        for line in body.splitlines():
+            if line.startswith('## '):
+                section = line[3:].strip()
+                continue
+            if section not in ('Предложенные поручения', 'Поручения') or not line.lstrip().startswith('- '):
+                continue
+            match = re.search(r'исполнитель:\s*([^;]+)', line, re.I)
+            if not match:
+                continue
+            text = re.sub(r'^-\s*(\[[ xX]\]\s*)?', '', line.strip()).split(';')[0]
+            text = re.sub(r'⟨[^⟩]*⟩', '', text)
+            text = re.sub(r'\([^)]*\)', '', text)
+            text = re.sub(r'^открытый вопрос:\s*(вопрос\s+)?', 'проработать вопрос ', text.strip(), flags=re.I)
+            # Парсер принимает слова с заглавной за имена: «ИИ-модели» → «модели».
+            text = re.sub(r'ИИ-', '', text).replace(' ИИ ', ' ').strip(' .')
+            if text:
+                orders.append(f'{match.group(1).strip()} — {text[0].lower()}{text[1:]}.')
+        if not orders:
+            raise ValueError('В протоколе нет поручений с исполнителями. Нажмите «Раздать поручения» и назовите их.')
+        return ' '.join(orders) + ' Встречаемся в понедельник в одиннадцать утра.'
+
     def plan(self, protocol: int, revision: int) -> Plan:
         with self.service.database() as db:
             self._schema(db)
