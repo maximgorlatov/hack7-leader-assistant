@@ -4,6 +4,7 @@ import asyncio
 import fcntl
 import json
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -14,6 +15,7 @@ from telegram.error import BadRequest
 
 from .morning import telegram_visible_text
 from .profile_store import atomic_write
+from .process_lock import process_lock
 
 
 class Topic(StrEnum):
@@ -122,6 +124,16 @@ class Workspace:
     def team(self) -> Destination | None:
         thread = self.threads.get(Topic.TEAM.value)
         return Destination(self.chat_id, thread) if thread else None
+
+    @asynccontextmanager
+    async def guard_mail(self):
+        async with self.mail_lock:
+            if self.plan_path is None:
+                yield
+            else:
+                self.plan_path.parent.mkdir(parents=True, exist_ok=True)
+                async with process_lock(self.plan_path.with_name(f'telegram-mail-{self.chat_id}.lock')):
+                    yield
 
     @classmethod
     def load(cls, path: Path) -> Workspace:

@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 from telegram import Bot, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
 from telegram.constants import ChatAction as TelegramAction, ChatType, ParseMode
 from telegram.error import BadRequest, RetryAfter, TelegramError
-from telegram.request import HTTPXRequest
+from telegram.request import BaseRequest, HTTPXRequest
 from telegram.ext import (
     Application, CallbackQueryHandler, CommandHandler, ContextTypes, Defaults, MessageHandler, filters,
 )
@@ -29,6 +29,7 @@ from .briefing import briefing_text
 from .autonomy import DecisionKey, MailDecision, mail_decision_id
 from .caldav_calendar import CalendarError
 from .chat import ChatReply, answer_question
+from .process_lock import process_lock
 from .delivery import MailTransport
 from .followup import FollowupNotice
 from .imap_mail import MailboxError
@@ -134,7 +135,7 @@ async def _send_part(bot: Bot, chat: int, text: str, **kwargs):
         return await bot.send_message(chat, text, **kwargs)
 
 
-async def _text(bot: Bot, chat: Target, text: str, *, markup=None) -> None:
+async def _text(bot: Bot, chat: Target, text: str, *, markup=None):
     chunks = []
     while text:
         boundary = len(text)
@@ -143,9 +144,11 @@ async def _text(bot: Bot, chat: Target, text: str, *, markup=None) -> None:
             boundary = split + 1 if split >= 0 else 1900
         chunks.append(escape(text[:boundary], quote=False))
         text = text[boundary:]
+    message = None
     for index, part in enumerate(chunks):
-        await _send(bot, chat, part, parse_mode=ParseMode.HTML,
-                    reply_markup=markup if index == len(chunks) - 1 else None)
+        message = await _send(bot, chat, part, parse_mode=ParseMode.HTML,
+                              reply_markup=markup if index == len(chunks) - 1 else None)
+    return message
 
 
 async def _typing(bot: Bot, chat: Target) -> None:
@@ -775,7 +778,7 @@ class TelegramUI:
                 return
             chat = workspace.destination(Event.MAIL_APPROVAL)
             flow = MailFlow(service, chat.chat_id, chat.thread_id)
-            async with workspace.mail_lock:
+            async with workspace.guard_mail():
                 await asyncio.to_thread(service.reset_demo_mail)
                 state = await asyncio.to_thread(flow.state)
                 context.chat_data.pop(self.state_key(update, 'mail_input', target=chat), None)
@@ -886,7 +889,7 @@ class TelegramUI:
                         await send_assignment_board(context.bot, chat, service)
                 return
             if kind in ('l', 'm') and self._mail_flow(chat, service):
-                lock = self.workspace.mail_lock if isinstance(chat, Destination) else self.private_mail_lock
+                lock = self.workspace.guard_mail() if isinstance(chat, Destination) else self.private_mail_lock
                 async with lock:
                     if kind == 'l':
                         await self._flow_callback(update, context, service, chat, operation, key)
@@ -1170,7 +1173,7 @@ class TelegramUI:
                 if flow is None:
                     await self._edit_mail(update, context, service, mail_input, text)
                 else:
-                    lock = self.workspace.mail_lock if isinstance(chat, Destination) else self.private_mail_lock
+                    lock = self.workspace.guard_mail() if isinstance(chat, Destination) else self.private_mail_lock
                     async with lock:
                         state = await asyncio.to_thread(flow.state)
                         if state.queue != mail_input.message or state.active == ((mail_input.item, mail_input.revision),):
@@ -1244,7 +1247,7 @@ async def send_assignment_notice(bot: Bot, chat: Target, service: Service, text:
 
 
 async def send_followup_notice(bot: Bot, chat: Target, service: Service, notice: FollowupNotice, *,
-                               closed: bool = False, recipient: str = '') -> None:
+                               closed: bool = False, recipient: str = ''):
     markup = None
     if not closed and notice.kind in ('reminder', 'escalation'):
         key = f'{notice.id}:{_scope(service)}'
@@ -1252,7 +1255,7 @@ async def send_followup_notice(bot: Bot, chat: Target, service: Service, notice:
     text = f'Кому · {recipient}\n{notice.text}' if recipient else notice.text
     if notice.kind == 'escalation':
         text = f'⚠️ Эскалация\n{text}'
-    await _text(bot, chat, text, markup=markup)
+    return await _text(bot, chat, text, markup=markup)
 
 
 async def send_task_notices(bot: Bot, chat: Target, service: Service, *, owner: int,
@@ -1309,11 +1312,12 @@ async def tick_chat(bot: Bot, settings: Settings, chat: int, profile: str,
 
 async def _publish_meetings(bot: Bot, service: Service, chat: int, workspace: Workspace | None) -> None:
     target = workspace.destination(Event.PROTOCOL_APPROVAL) if workspace else chat
-    if service.settings.meeting_output:
-        await asyncio.to_thread(service.import_meeting_outbox, service.settings.meeting_output)
-    for draft in await asyncio.to_thread(service.drafts, unannounced=True):
-        await send_draft(bot, target, service, draft)
-        await asyncio.to_thread(service.mark_announced, draft.id)
+    async with process_lock(service.directory / '.meeting-publication.lock'):
+        if service.settings.meeting_output:
+            await asyncio.to_thread(service.import_meeting_outbox, service.settings.meeting_output)
+        for draft in await asyncio.to_thread(service.drafts, unannounced=True):
+            await send_draft(bot, target, service, draft)
+            await asyncio.to_thread(service.mark_announced, draft.id)
     if service.settings.managed_mail or workspace:
         for key, text in await asyncio.to_thread(service.meeting_updates):
             markup = InlineKeyboardMarkup([[_button('Рассмотрено', f'q:ack:{key}:{_scope(service)}')]])
@@ -1355,7 +1359,7 @@ async def _tick_operations(bot: Bot, service: Service, chat: int, now: datetime 
         except CalendarError as exc:
             LOG.warning('Обновление плана: %s', exc)
     if workspace and settings.managed_mail:
-        async with workspace.mail_lock:
+        async with workspace.guard_mail():
             await publish_mail_flow(bot, workspace.destination(Event.MAIL_APPROVAL), service)
     elif settings.managed_mail and settings.mail_matrix:
         async with private_mail_lock or asyncio.Lock():
@@ -1416,7 +1420,9 @@ async def _repeat_tick(settings: Settings, workspace: Workspace | None, tick, *,
         await asyncio.sleep(interval)
 
 
-def build_application(settings: Settings, transcribe: Transcribe | None = None) -> Application:
+def build_application(settings: Settings, transcribe: Transcribe | None = None, *,
+                      request: BaseRequest | None = None, polling: bool = True,
+                      workspace: Workspace | None = None) -> Application:
     from .agent import register_handlers
 
     settings = replace(settings, managed_mail=True)
@@ -1424,7 +1430,8 @@ def build_application(settings: Settings, transcribe: Transcribe | None = None) 
     token = settings.dotenv().get('TELEGRAM_BOT_TOKEN')
     if not token or not settings.chats():
         raise ValueError('Заполните TELEGRAM_BOT_TOKEN и TELEGRAM_CHATS в .env.')
-    workspace = Workspace.load(settings.topics) if settings.topics and settings.topics.is_file() else None
+    if workspace is None and settings.topics and settings.topics.is_file():
+        workspace = Workspace.load(settings.topics)
     if workspace and settings.topic_owner not in settings.chats():
         raise ValueError('В TELEGRAM_CHATS нет владельца группы с темами.')
     ui = TelegramUI(settings, transcribe or Deepgram(config.get('DEEPGRAM_API_KEY') or '', fallback=config.get('DEEPGRAM_API_KEY_2') or ''), workspace=workspace)
@@ -1456,6 +1463,10 @@ def build_application(settings: Settings, transcribe: Transcribe | None = None) 
     if os.environ.get('ASSISTANT_LONG_TIMEOUTS') == '1':
         builder = (builder.request(HTTPXRequest(connect_timeout=20, read_timeout=40, write_timeout=40, pool_timeout=30))
                    .get_updates_request(HTTPXRequest(connect_timeout=20, read_timeout=60, write_timeout=40, pool_timeout=30)))
+    if request is not None:
+        builder.request(request)
+    if not polling:
+        builder.updater(None)
     app = (builder.defaults(Defaults(parse_mode=ParseMode.HTML))
            .post_init(start).post_stop(stop).post_shutdown(stop).build())
     app.add_handler(CommandHandler(['start', 'plan', 'metrics', 'hours', 'tasks', 'protect', 'brief', 'protocol',

@@ -18,6 +18,7 @@
     let playing = false;
     let mouthLevel = 0;
     let nextBlink = 2700;
+    let fileInput;
 
     const unpack = (data) => Uint8Array.from(atob(data), c => c.charCodeAt(0));
     const frames = Promise.all(config.frames.map(data =>
@@ -174,6 +175,17 @@
     window.meetingMedia = {
         async ready() {
             await frames;
+        },
+        async startFileMicrophone() {
+            if (!config.fileMicrophone || fileInput) throw new Error("Недоступен WAV-микрофон");
+            startAudio();
+            await audio.resume();
+            // Preview uses the silent virtual track. Start reading the native WAV only in the call.
+            const stream = await originalGetUserMedia({audio: {
+                echoCancellation: false, noiseSuppression: false, autoGainControl: false
+            }});
+            fileInput = audio.createMediaStreamSource(stream);
+            fileInput.connect(analyser);
         },
         async capture(enabled) {
             capturing = enabled;

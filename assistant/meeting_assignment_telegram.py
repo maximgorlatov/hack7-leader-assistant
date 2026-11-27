@@ -14,6 +14,7 @@ from telegram.ext import ApplicationHandlerStop, CallbackQueryHandler, CommandHa
 from .caldav_calendar import CalendarError
 from .meeting_assignment_parse import Clarify
 from .meeting_assignments import FOLLOWUP_PREFIX, MeetingAssignments, Plan, when
+from .process_lock import process_lock
 from .service import Service
 from .topics import Destination, Event, Workspace
 
@@ -77,11 +78,16 @@ def _report(plan: Plan, calendar: str) -> str:
             f'В {plan.check:%H:%M} соберу ответы, кто промолчит — напомню.')
 
 
-async def drain(bot, service: Service, *, workspace: Workspace | None = None) -> None:
+def delivery_lock(service: Service):
+    return process_lock(service.directory / '.meeting-assignments.lock')
+
+
+async def drain(bot, service: Service, *, workspace: Workspace | None = None,
+                protocol: int | None = None) -> None:
     """Retry confirmed deliveries using their stored destination and per-message receipts."""
     flow = MeetingAssignments(service)
-    async with _lock(service):
-        pending = await asyncio.to_thread(flow.pending)
+    async with _lock(service), delivery_lock(service):
+        pending = await asyncio.to_thread(flow.pending, protocol)
         for row in pending:
             try:
                 chat, message, used_fallback = await _send_to_employee(bot, row, row['text'], workspace=workspace)
@@ -90,7 +96,7 @@ async def drain(bot, service: Service, *, workspace: Workspace | None = None) ->
                 continue
             await asyncio.to_thread(flow.delivered, row['task'], chat, message, fallback=used_fallback)
 
-        reports = await asyncio.to_thread(flow.pending_reports)
+        reports = await asyncio.to_thread(flow.pending_reports, protocol)
         if not (pending or reports):
             return
         await asyncio.to_thread(flow.materialize)
@@ -104,11 +110,11 @@ async def drain(bot, service: Service, *, workspace: Workspace | None = None) ->
             plan = Plan.from_row(row)
             target = _target(row['report_chat'], row['report_thread'])
             try:
-                await _plain(bot, target, _report(plan, calendar))
+                message = await _plain(bot, target, _report(plan, calendar))
             except TelegramError as exc:
                 LOG.warning('Итог рассылки поручений: %s', type(exc).__name__)
                 continue
-            await asyncio.to_thread(flow.report_sent, plan.protocol)
+            await asyncio.to_thread(flow.report_sent, plan.protocol, row['report_chat'], message.message_id)
 
 
 async def send_notice(bot, owner: int, service: Service, notice, *, workspace: Workspace | None = None) -> bool:
@@ -117,7 +123,7 @@ async def send_notice(bot, owner: int, service: Service, notice, *, workspace: W
     from .bot import send_followup_notice
 
     flow = MeetingAssignments(service)
-    async with _lock(service):
+    async with _lock(service), delivery_lock(service):
         if not await asyncio.to_thread(flow.notice_pending, notice.id):
             return True
         if notice.kind == 'reminder':
@@ -134,8 +140,8 @@ async def send_notice(bot, owner: int, service: Service, notice, *, workspace: W
             await asyncio.to_thread(flow.reminder_delivered, notice.task_id, chat, message, notice.id,
                                     fallback=fallback, text=text)
         else:
-            await send_followup_notice(bot, owner, service, notice)
-            await asyncio.to_thread(service.acknowledge_followup, notice.id)
+            message = await send_followup_notice(bot, owner, service, notice)
+            await asyncio.to_thread(flow.notice_sent, notice.id, owner, message.message_id)
     return True
 
 
@@ -222,7 +228,7 @@ class TelegramMeetingAssignments:
                 context.chat_data.pop(key, None)
                 with suppress(TelegramError):
                     await query.edit_message_reply_markup(reply_markup=None)
-                await drain(context.bot, service, workspace=workspace)
+                await drain(context.bot, service, workspace=workspace, protocol=item)
             else:
                 if operation == 'edit':
                     plan = await asyncio.to_thread(flow.plan, item, revision)

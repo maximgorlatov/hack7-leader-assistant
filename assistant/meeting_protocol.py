@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import re
 import tempfile
 import time
 from collections import Counter
@@ -54,8 +55,10 @@ class Meeting:
     demo: bool = False
     leader_absent: bool = False
 
-    def recording_folder(self, root: Path) -> Path:
-        folder = root / uuid4().hex
+    def recording_folder(self, root: Path, recording_id: str | None = None) -> Path:
+        if recording_id is not None and not re.fullmatch('[0-9a-f]{32}', recording_id):
+            raise ValueError('Некорректный ID записи.')
+        folder = root / (recording_id or uuid4().hex)
         folder.mkdir(mode=0o700, parents=True)
         return folder
 

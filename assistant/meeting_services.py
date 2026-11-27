@@ -20,6 +20,8 @@ from dotenv import load_dotenv
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
+from .profile_store import atomic_write
+
 SAMPLE_RATE = 16_000
 WAV_CHECKPOINT = 10
 GEMINI = 'https://generativelanguage.googleapis.com/v1beta'
@@ -203,9 +205,13 @@ def model_method(model: str) -> str:
 
 
 class Voice:
-    def __init__(self, piper_model: Path | None) -> None:
+    def __init__(self, piper_model: Path | None, *, voice: str | None = None,
+                 speechkit_key: str = '', cache_dir: Path | None = None) -> None:
         self.piper_model = piper_model
         self.piper = None
+        self.voice = voice
+        self.speechkit_key = speechkit_key
+        self.cache_dir = cache_dir or Path('meeting-output/tts_cache_yandex125')
 
     def say(self, text: str) -> bytes:
         start = time.monotonic()
@@ -214,7 +220,8 @@ class Voice:
         else:
             import hashlib
             # Яндекс SpeechKit используется как постоянный голос аватара.
-            cache = Path('meeting-output/tts_cache_yandex125') / (hashlib.sha256(text.encode()).hexdigest()[:24] + '.wav')
+            cache_key = f'{self.voice}\0{text}' if self.voice else text
+            cache = self.cache_dir / (hashlib.sha256(cache_key.encode()).hexdigest()[:24] + '.wav')
             if cache.is_file():
                 audio = cache.read_bytes()
             else:
@@ -229,19 +236,21 @@ class Voice:
                         time.sleep(2 * (attempt + 1))
                 else:
                     raise RuntimeError(f'SpeechKit недоступен: {last}')
-                cache.parent.mkdir(parents=True, exist_ok=True)
-                cache.write_bytes(audio)
+                atomic_write(cache, audio)
         with wave.open(io.BytesIO(audio), 'rb') as wav:
             duration = wav.getnframes() / wav.getframerate()
         elapsed = time.monotonic() - start
         print(f'TTS {self.name}: синтез {elapsed:.3f} с, аудио {duration:.2f} с', flush=True)
         return audio
 
-    @staticmethod
-    def _speechkit(text: str) -> bytes:
+    def _speechkit(self, text: str) -> bytes:
         import subprocess
-        mp3 = subprocess.run(['sudo', '-n', '-u', 'dev', 'python3', '/usr/local/lib/jarvis_call/tts.py'],
-                             input=text.encode(), capture_output=True, timeout=30, check=True).stdout
+        helper = '/usr/local/lib/jarvis_call/tts.py'
+        if self.voice:
+            mp3 = self._speechkit_variant(text, helper)
+        else:
+            mp3 = subprocess.run(['sudo', '-n', '-u', 'dev', 'python3', helper], input=text.encode(),
+                                 capture_output=True, timeout=30, check=True).stdout
         if not mp3:
             raise RuntimeError('SpeechKit не вернул аудио')
         import tempfile
@@ -250,6 +259,43 @@ class Voice:
             subprocess.run(['ffmpeg', '-v', 'error', '-i', 'pipe:0', '-filter:a', 'atempo=0.8333', '-ac', '1', '-ar', str(SAMPLE_RATE),
                             '-c:a', 'pcm_s16le', str(out)], input=mp3, capture_output=True, timeout=30, check=True)
             return out.read_bytes()
+
+    def _speechkit_variant(self, text: str, helper: str) -> bytes:
+        import subprocess
+
+        if self.speechkit_key:
+            body = json.dumps({'text': text, 'hints': [{'voice': self.voice}, {'speed': 1.5}],
+                               'outputAudioSpec': {'containerAudio': {'containerAudioType': 'MP3'}}}).encode()
+            request = Request('https://tts.api.cloud.yandex.net/tts/v3/utteranceSynthesis', data=body,
+                              headers={'Authorization': f'Api-Key {self.speechkit_key}',
+                                       'Content-Type': 'application/json'})
+            try:
+                with urlopen(request, timeout=10) as response:
+                    pieces = [json.loads(line).get('result', {}).get('audioChunk', {}).get('data')
+                              for line in response if line.strip()]
+                audio = b''.join(base64.b64decode(piece, validate=True) for piece in pieces if piece)
+                if audio:
+                    return audio
+            except (OSError, ValueError):
+                pass  # The project's SpeechKit key may be scoped to STT.
+
+        # Keep the host's SpeechKit credentials in the same helper used by the avatar.
+        script = '''
+import runpy
+import sys
+
+tts = runpy.run_path(sys.argv[1])
+env = tts['load_env']()
+audio = tts['v3'](sys.stdin.read(), env['YANDEX_SPEECHKIT_API_KEY'], env['YANDEX_FOLDER_ID'], sys.argv[2], '')
+if audio:
+    sys.stdout.buffer.write(audio)
+else:
+    sys.exit(4)
+'''
+        argv = ['python3', '-c', script, helper, self.voice]
+        if not os.access('/home/dev/jarvis-bridge/secrets.env', os.R_OK):
+            argv = ['sudo', '-n', '-u', 'dev', *argv]
+        return subprocess.run(argv, input=text.encode(), capture_output=True, timeout=30, check=True).stdout
 
     @property
     def name(self) -> str:

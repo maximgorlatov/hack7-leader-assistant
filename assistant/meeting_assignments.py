@@ -121,6 +121,10 @@ CREATE TABLE IF NOT EXISTS voice_deliveries (
 CREATE TABLE IF NOT EXISTS voice_reply_targets (
     chat INTEGER NOT NULL, message INTEGER NOT NULL, task TEXT NOT NULL, PRIMARY KEY (chat, message)
 );
+CREATE TABLE IF NOT EXISTS voice_telegram_receipts (
+    kind TEXT NOT NULL, item INTEGER NOT NULL, chat INTEGER NOT NULL, message INTEGER NOT NULL,
+    PRIMARY KEY (kind, item)
+);
 """
 
 
@@ -403,13 +407,14 @@ class MeetingAssignments:
             db.execute('DELETE FROM voice_invites WHERE digest=?', (self._digest(token),))
         return person
 
-    def pending(self):
+    def pending(self, protocol: int | None = None):
         with self.service.database() as db:
             self._schema(db)
             rows = db.execute(
                 'SELECT d.*, p.telegram_chat_id FROM voice_deliveries d '
                 'LEFT JOIN voice_people p ON p.person=d.assignee '
-                'WHERE d.delivered_chat IS NULL ORDER BY d.protocol, d.rowid'
+                'WHERE d.delivered_chat IS NULL AND (? IS NULL OR d.protocol=?) ORDER BY d.protocol, d.rowid',
+                (protocol, protocol),
             )
             configured = {person: chat for chat, person in self.service.settings.chats().items()}
             return tuple(self._contact(row, configured) for row in rows)
@@ -523,16 +528,28 @@ class MeetingAssignments:
                 raise ValueError('Ответ доступен только исполнителю этого поручения.')
             service._followup(db).receive(task, row['assignee'], event, text)
 
-    def pending_reports(self):
+    def pending_reports(self, protocol: int | None = None):
         with self.service.database() as db:
             self._schema(db)
             return db.execute(
                 'SELECT p.* FROM voice_plans p WHERE p.confirmed=1 AND p.report_sent=0 '
                 'AND NOT EXISTS (SELECT 1 FROM voice_deliveries d WHERE d.protocol=p.protocol '
-                'AND d.delivered_chat IS NULL) ORDER BY p.protocol'
+                'AND d.delivered_chat IS NULL) AND (? IS NULL OR p.protocol=?) ORDER BY p.protocol',
+                (protocol, protocol),
             ).fetchall()
 
-    def report_sent(self, protocol: int) -> None:
+    def report_sent(self, protocol: int, chat: int, message: int) -> None:
         with self.service.database() as db, db:
             self._schema(db)
             db.execute('UPDATE voice_plans SET report_sent=1 WHERE protocol=?', (protocol,))
+            self._receipt(db, 'report', protocol, chat, message)
+
+    @staticmethod
+    def _receipt(db, kind: str, item: int, chat: int, message: int) -> None:
+        db.execute('INSERT OR IGNORE INTO voice_telegram_receipts VALUES (?, ?, ?, ?)', (kind, item, chat, message))
+
+    def notice_sent(self, notice: int, chat: int, message: int) -> None:
+        with self.service.database() as db, db:
+            self._schema(db)
+            self.service._followup(db).acknowledge(notice)
+            self._receipt(db, 'followup', notice, chat, message)

@@ -62,13 +62,14 @@ def portrait(directory: Path, name: str) -> Image.Image:
         return ImageOps.fit(image.convert('RGB'), (360, 360), Image.Resampling.LANCZOS)
 
 
-def portrait_script(directory: Path, static: bool) -> str:
+def portrait_script(directory: Path, static: bool, *, file_microphone: bool = False) -> str:
     portraits = []
     for name in () if static else FRAMES:
         compressed = io.BytesIO()
         portrait(directory, name).save(compressed, 'JPEG', quality=90)
         portraits.append(base64.b64encode(compressed.getvalue()).decode('ascii'))
-    options = json.dumps({'origin': ORIGIN, 'frames': portraits, 'static': static})
+    options = json.dumps({'origin': ORIGIN, 'frames': portraits, 'static': static,
+                          'fileMicrophone': file_microphone})
     js = Path(__file__).with_name('meeting_media.js').read_text(encoding='utf-8')
     return f'({js})({options})'
 
@@ -212,9 +213,12 @@ class Turn:
     def final(self, segment: Segment) -> None:
         text = segment.text.strip()
         # Deepgram иногда присылает ту же фразу дважды — второй раз не отвечаем.
-        if text and text != getattr(self, 'last_text', None):
-            self.last_text = text
-            self.pending.append(segment)
+        previous = getattr(self, 'last_segment', None)
+        if not text or (previous and previous.text.strip() == text
+                        and (segment.start == previous.start or segment.start < previous.end)):
+            return
+        self.last_segment = segment
+        self.pending.append(segment)
         if time.monotonic() >= self.ignore_until and (match := ADDRESSED.search(segment.text)):
             self.requests.append(match[1])
 
@@ -260,7 +264,11 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
         with (folder / 'dialog.txt').open('a', encoding='utf-8') as log:
             log.write(f'{speaker}: {" ".join(text.split())}\n')
 
-    async def play(text: str, clip: bytes, *, filler: bool = False) -> None:
+    def log_event(**event) -> None:
+        with (folder / 'turns.jsonl').open('a', encoding='utf-8') as log:
+            log.write(json.dumps(event, ensure_ascii=False) + '\n')
+
+    async def play(text: str, clip: bytes, *, filler: bool = False) -> Segment:
         nonlocal recorded_lines
         recorded_lines += 1
         atomic_write(folder / f'avatar-{recorded_lines:04d}.wav', clip)
@@ -268,11 +276,24 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
         await speak(page, clip)
         end = stt.recorded_bytes / (2 * SAMPLE_RATE)
         log_speech(AGENT, text)
-        agent_segments.append(Segment(AGENT, start, end, ' '.join(text.split())))
+        segment = Segment(AGENT, start, end, ' '.join(text.split()))
+        agent_segments.append(segment)
         if not filler:
             dialog.said(text)
+        return segment
 
-    async def converse(utterance: str) -> None:
+    def log_answer(kind: str, utterance: str, bounds: tuple[float, float], result: Segment) -> None:
+        question_start, question_end = bounds
+        log_event(kind=kind, question=utterance, answer=result.text, question_start=question_start,
+                  question_end=question_end,
+                  audio_start=result.start, audio_end=result.end,
+                  latency_seconds=round(max(0, result.start - question_end), 3))
+
+    async def answer(utterance: str, bounds: tuple[float, float], phrase: str, *, kind: str) -> None:
+        result = await play(phrase, await asyncio.to_thread(Voice(args.piper_model).say, phrase))
+        log_answer(kind, utterance, bounds, result)
+
+    async def converse(utterance: str, bounds: tuple[float, float]) -> None:
         started_at = time.monotonic()
         dialog.today = service.today()
         with track(service, 'meeting', folder.name):
@@ -280,7 +301,8 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
         try:
             done, _ = await asyncio.wait({thinking}, timeout=2.5)
             if not done and filler:
-                await play(THINKING, filler, filler=True)
+                segment = await play(THINKING, filler, filler=True)
+                log_answer('filler', utterance, bounds, segment)
             try:
                 phrase = await thinking
             except Exception as exc:  # noqa: BLE001 — встреча не должна падать из-за модели
@@ -292,9 +314,11 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
                 await asyncio.gather(thinking, return_exceptions=True)
         print(f'Ответ за {time.monotonic() - started_at:.1f} с: {phrase or "(молчу)"}', flush=True)
         if phrase:
-            await play(phrase, await asyncio.to_thread(Voice(args.piper_model).say, phrase))
+            await answer(utterance, bounds, phrase, kind='dialog')
+        else:
+            log_event(kind='silent', question=utterance, answer='', question_start=bounds[0], question_end=bounds[1])
 
-    async def respond(request: str) -> None:
+    async def respond(request: str, utterance: str, bounds: tuple[float, float]) -> None:
         if WRAPUP.fullmatch(request):
             try:
                 day = date.fromisoformat(meeting.day)
@@ -312,12 +336,22 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
                 phrase = 'Устный итог недоступен. Запись встречи продолжается.'
         else:
             phrase = await asyncio.to_thread(answer_meeting_request, service, folder.name, request)
-        await play(phrase, await asyncio.to_thread(Voice(args.piper_model).say, phrase))
+        await answer(utterance, bounds, phrase, kind='request')
 
-    async def confirm_close() -> None:
-        clip = await asyncio.to_thread(Voice(args.piper_model).say, CLOSING_REPLY)
-        await play(CLOSING_REPLY, clip)
+    async def confirm_close(utterance: str, bounds: tuple[float, float]) -> None:
+        await answer(utterance, bounds, CLOSING_REPLY, kind='close')
         stop.set()
+
+    async def intro(text: str, clip: bytes, last: bool) -> None:
+        started_at = datetime.now(UTC).isoformat()
+        segment = await play(text, clip)
+        log_event(kind='intro', answer=segment.text, started_at=started_at,
+                  audio_start=segment.start, audio_end=segment.end)
+        if last:
+            log_event(kind='intro_done')
+
+    if not clips:
+        log_event(kind='intro_unavailable')
 
     try:
         while not stop.event.is_set():
@@ -361,6 +395,7 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
                 for seg in segments:
                     dialog.heard(f'Участник {seg.speaker}' if seg.speaker is not None else 'Участник', seg.text)
                 utterance = ' '.join(seg.text for seg in segments)
+                bounds = min(seg.start for seg in segments), max(seg.end for seg in segments)
                 last_said = dialog.history_said[-1] if dialog.history_said else ''
                 # Отвечает, если обратились по имени, или это первый ответ на его вопрос повестки.
                 to_me = bool(WAKE_WORD.search(utterance)) or last_said == getattr(args, 'opening_question', None)
@@ -375,19 +410,20 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
                 turn.start_speaking()
                 if confirms_meeting_close(utterance):
                     clips.clear()
-                    speech = asyncio.create_task(confirm_close())
+                    speech = asyncio.create_task(confirm_close(utterance, bounds))
                 elif command and (not WRAPUP.fullmatch(request) or not wrapped):
                     if WRAPUP.fullmatch(request):
                         wrapped = True
                         clips.clear()
-                    speech = asyncio.create_task(respond(request))
+                    speech = asyncio.create_task(respond(request, utterance, bounds))
                 else:
                     clips.clear()
-                    speech = asyncio.create_task(converse(utterance))
+                    speech = asyncio.create_task(converse(utterance, bounds))
             elif clips and not speech and status['sendingAudio'] and (first or now >= question_at):
                 print('Озвучиваю представление' if first else f'Озвучиваю вопрос {spoken}', flush=True)
                 turn.start_speaking()
-                speech = asyncio.create_task(play(*clips.pop(0)))
+                text, clip = clips.pop(0)
+                speech = asyncio.create_task(intro(text, clip, not clips))
                 spoken += 1
             try:
                 await asyncio.wait_for(stop.event.wait(), timeout=0.2)
@@ -433,7 +469,7 @@ async def record(page: Page, args, stop: Stop, meeting: Meeting, clips: list[tup
     )
     await join_room(page, args, args.name, stop.event)
     print('Бот вошёл в Телемост', flush=True)
-    folder = meeting.recording_folder(args.output)
+    folder = meeting.recording_folder(args.output, getattr(args, 'recording_id', None))
     error = None
     agent_segments = []
     try:
@@ -585,6 +621,7 @@ def main() -> int:
     run.add_argument('--piper-model', type=Path, help='Локальная модель Piper вместо Gemini TTS')
     run.add_argument('--keyterm', action='append', default=[], help='Термин или имя для Deepgram')
     run.add_argument('--output', type=Path)
+    run.add_argument('--recording-id', help='ID каталога записи, 32 шестнадцатеричных символа')
 
     guest = commands.add_parser('guest', help='Озвучить тестовый WAV из отдельного браузера')
     add_browser_args(guest, name='Тестовый участник')
@@ -606,6 +643,8 @@ def main() -> int:
         parser.error('--join-timeout должен быть больше нуля')
     if args.command == 'run' and (args.pause <= 0 or args.seconds < 0):
         parser.error('--pause должен быть больше нуля, --seconds не может быть отрицательным')
+    if args.command == 'run' and args.recording_id and not re.fullmatch('[0-9a-f]{32}', args.recording_id):
+        parser.error('Некорректный --recording-id')
     if args.command == 'run' and any(not ADDRESS.fullmatch(address) for address in args.recipient):
         parser.error('Укажите действительный email в --recipient.')
     if args.command == 'guest' and (args.delay < 0 or args.tail < 0):

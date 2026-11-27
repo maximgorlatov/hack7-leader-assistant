@@ -264,8 +264,10 @@ def materialize(db: sqlite3.Connection, directory: Path) -> None:
                     'file': path.name, 'kind': row['kind'], 'to': row['recipient'],
                     'subject': row['subject'], 'at': row['created'],
                 }, ensure_ascii=False))
+        path = directory / 'outbox' / 'journal.jsonl'
         if journal:
-            path = directory / 'outbox' / 'journal.jsonl'
             payload = ('\n'.join(journal) + '\n').encode()
             if not path.is_file() or path.read_bytes() != payload:
                 atomic_write(path, payload)
+        else:
+            path.unlink(missing_ok=True)
