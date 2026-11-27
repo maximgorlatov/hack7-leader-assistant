@@ -220,6 +220,12 @@ class TelegramMeetingAssignments:
         try:
             if scope != _scope(service):
                 raise ValueError('Кнопка относится к другому профилю или прогону.')
+            if operation == 'auto':
+                # Одна кнопка — сразу всё: поручения из протокола, рассылка, Google Календарь. Без промежуточной карточки.
+                text = await asyncio.to_thread(flow.quick_order, item, revision)
+                plan = await asyncio.to_thread(flow.save, item, revision, text)
+                await _plain(context.bot, chat, plan.render(service.profile.name), markup=None)
+                revision, operation = plan.revision, 'send'
             if operation == 'send':
                 workspace = self.ui.workspace if update.effective_user.id == self.ui.settings.topic_owner else None
                 if workspace and workspace.team is None:
@@ -234,13 +240,6 @@ class TelegramMeetingAssignments:
                     await query.edit_message_reply_markup(reply_markup=None)
                 await asyncio.to_thread(service.flush_demo_mail)
                 await drain(context.bot, service, workspace=workspace, protocol=item)
-            elif operation == 'auto':
-                text = await asyncio.to_thread(flow.quick_order, item, revision)
-                plan = await asyncio.to_thread(flow.save, item, revision, text)
-                markup = _markup(('✅ Отправить всё', f'v:send:{item}:{plan.revision}:{scope}'),
-                                 ('✏️ Поправить', f'v:edit:{item}:{plan.revision}:{scope}'))
-                context.chat_data.pop(key, None)
-                await _plain(context.bot, chat, plan.render(service.profile.name), markup=markup)
             else:
                 if operation == 'edit':
                     plan = await asyncio.to_thread(flow.plan, item, revision)

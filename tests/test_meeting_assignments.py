@@ -295,9 +295,7 @@ def test_protection_rechecked_and_mandatory_approval_visible(tmp_path):
         queue_event(db, 'test-protected', '1:1 с коллегой', monday, monday + timedelta(minutes=30),
                     NOW, 'protected')
     text = 'Дмитрию — утвердить бюджет. Встречаемся в понедельник в 11:00.'
-    with pytest.raises(Clarify, match='11:00 занято') as conflict:
-        flow.save(draft.id, draft.revision, text)
-    plan = flow.save(draft.id, draft.revision, conflict.value.apply(text, '11:30'))
+    plan = flow.save(draft.id, draft.revision, text)  # занято → ближайшее свободное, без вопроса
     assert plan.start == monday + timedelta(minutes=30)
     assert 'Денежные решения' in plan.render(service.profile.name)
     assert flow.pending() == ()

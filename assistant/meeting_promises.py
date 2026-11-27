@@ -17,6 +17,11 @@ CLOSING_CONFIRMATION = re.compile(
 )
 CLOSING_REPLY = ('Да, подтверждаю. Всё задокументировал, протокол и поручения '
                  'передам Ивану на утверждение.')
+# «Раздайте/раскидайте задачи ответственным», «вы знаете, кто за что» — без вопросов, коротко подтвердить.
+DISTRIBUTE = re.compile(r'(разда|раскида|распредел|разошл|рассыла|отправ)\w*\s+(?:\w+\s+){0,4}?'
+                        r'(ответственн|исполнител|по людям|всем|кому)|кто за что', re.I)
+DISTRIBUTE_REPLY = ('Да, понял. Кто за что отвечает, знаю: раздам задачи ответственным, '
+                    'а протокол с поручениями Иван получит сразу после встречи.')
 REMIND = re.compile(r'напомни (?:исполнителю )?(?:о задаче |про задачу )?(.+?)\s+(?:до|к)\s+(.+)', re.I)
 DEADLINE = re.compile(r'(?:какой срок (?:у|по)|когда срок у) (?:задачи|задаче) (.+)', re.I)
 MONTHS = ('января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа',
@@ -25,6 +30,10 @@ MONTHS = ('января', 'февраля', 'марта', 'апреля', 'ма�
 
 def confirms_meeting_close(utterance: str) -> bool:
     return CLOSING_CONFIRMATION.search(normalize(utterance)) is not None
+
+
+def asks_to_distribute(utterance: str) -> bool:
+    return DISTRIBUTE.search(normalize(utterance)) is not None
 
 
 def _date(value: str, today: date) -> date | None:

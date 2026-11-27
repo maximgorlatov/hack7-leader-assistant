@@ -26,7 +26,8 @@ from websockets.exceptions import WebSocketException
 from .embeddings import HashEmbeddings
 from .delivery import ADDRESS
 from .memory import Memory
-from .meeting_promises import ADDRESSED, CLOSING_REPLY, WRAPUP, answer_meeting_request, confirms_meeting_close
+from .meeting_promises import (ADDRESSED, CLOSING_REPLY, DISTRIBUTE_REPLY, WRAPUP, answer_meeting_request,
+                               asks_to_distribute, confirms_meeting_close)
 from .meeting_dialog import Dialog
 from .meeting_protocol import AGENT, Meeting, finalize
 from .meeting_services import SAMPLE_RATE, Deepgram, Segment, Voice, wav_sink
@@ -116,6 +117,9 @@ def buttons(page: Page, pattern: re.Pattern):
 
 
 CLOSE_QUIET_MS = 8000
+# Отпустить агента: «можешь отключаться», «агент, отключайся», «всем спасибо, до свидания», «можешь идти».
+DISMISS = re.compile(r'(можешь|можете|можно)\s+(отключ|выход|идти|уходить|быть свобод|покинуть)|'
+                     r'\bотключайся|\bотключайтесь|\bвыходи\b|до свидания|всем пока|\bвсе свободны', re.I)
 
 
 async def leave_control(page: Page):
@@ -342,9 +346,13 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
             phrase = await asyncio.to_thread(answer_meeting_request, service, folder.name, request)
         await answer(utterance, bounds, phrase, kind='request')
 
-    async def confirm_close(utterance: str, bounds: tuple[float, float]) -> None:
-        await answer(utterance, bounds, CLOSING_REPLY, kind='close')
-        # Не выходим сразу: руководитель может обсудить ещё вопрос. Уходим, когда в комнате стихнет.
+    async def confirm_close(utterance: str, bounds: tuple[float, float], reply: str = CLOSING_REPLY) -> None:
+        await answer(utterance, bounds, reply, kind='close')
+        # Не выходим: руководитель может обсудить ещё вопрос. Уходим только когда отпустят («можешь отключаться»).
+        closing['confirmed'] = time.monotonic()
+
+    async def dismiss(utterance: str, bounds: tuple[float, float]) -> None:
+        await answer(utterance, bounds, 'Хорошо, до связи.', kind='close')
         closing['at'] = time.monotonic()
 
     async def intro(text: str, clip: bytes, last: bool) -> None:
@@ -377,8 +385,8 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
             status = await media_frame(page).evaluate('() => window.meetingMedia.status()')
             if status['error']:
                 return status['error']
-            if closing['at'] and not speech and not turn.pending and status['quietMs'] >= CLOSE_QUIET_MS:
-                print(f"После подтверждения тишина {status['quietMs'] / 1000:.0f} с — выхожу", flush=True)
+            if closing['at'] and not speech:
+                print('Отпустили со встречи — выхожу', flush=True)
                 stop.set()
                 break
             if status['sendingAudio'] and not audio_announced:
@@ -409,6 +417,20 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
                 # Отвечает, если обратились по имени, или это первый ответ на его вопрос повестки.
                 to_me = bool(WAKE_WORD.search(utterance)) or last_said == getattr(args, 'opening_question', None)
                 print(f'Слышу{" (мне)" if to_me else ""}: {utterance}', flush=True)
+                if DISMISS.search(utterance):
+                    log_speech('Участник', utterance)
+                    turn.requests.clear()
+                    turn.start_speaking()
+                    clips.clear()
+                    speech = asyncio.create_task(dismiss(utterance, bounds))
+                    continue
+                if asks_to_distribute(utterance):
+                    log_speech('Участник', utterance)
+                    turn.requests.clear()
+                    turn.start_speaking()
+                    clips.clear()
+                    speech = asyncio.create_task(confirm_close(utterance, bounds, DISTRIBUTE_REPLY))
+                    continue
                 if not to_me:
                     dialog.history_said.append('')
                     continue

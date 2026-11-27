@@ -483,8 +483,50 @@ class Service:
             try:
                 if transport := self.mail_transport():
                     self.flush_mail(transport)
+                    try:
+                        self._drop_assignment_inbox_copies(transport)
+                    except Exception as exc:  # уборка копий не должна ломать рассылку
+                        LOG.warning('Уборка копий поручений из входящих: %s', type(exc).__name__)
             except (OSError, ValueError) as exc:
                 LOG.warning('Отправка демо-почты из очереди: %s', type(exc).__name__)
+
+    def _drop_assignment_inbox_copies(self, transport: MailTransport) -> None:
+        """Демо: поручения уходят на ящик самого Ивана. Копия остаётся в «Отправленных»,
+        во входящих её быть не должно (Максим, 27.11). Удаляем только письма от нас с точной темой."""
+        import email as _email
+        import email.header as _header
+        import email.utils  # noqa: F401
+        import imaplib
+        subject_exact = 'Поручение и приглашение на встречу по ИИ-агентам'
+        if not transport.username or not transport.password:
+            return
+        client = imaplib.IMAP4_SSL('imap.yandex.ru', 993, timeout=20)
+        try:
+            client.login(transport.username, transport.password)
+            client.select('INBOX')
+            _, data = client.uid('search', None, 'SINCE', self.clock().strftime('%d-%b-%Y'))
+            uids = (data[0] or b'').decode().split()
+            if not uids:
+                return
+            _, rows = client.uid('fetch', ','.join(uids), '(UID BODY.PEEK[HEADER.FIELDS (SUBJECT FROM)])')
+            doomed = []
+            for row in rows:
+                if not isinstance(row, tuple):
+                    continue
+                meta, raw = row[0].decode(errors='ignore'), row[1].decode(errors='ignore')
+                msg = _email.message_from_string(raw)
+                subject = str(_header.make_header(_header.decode_header(msg.get('Subject') or ''))).strip()
+                sender = _email.utils.parseaddr(str(_header.make_header(_header.decode_header(msg.get('From') or ''))))[1]
+                if subject == subject_exact and sender.casefold() == transport.sender.rpartition('<')[2].strip('>').casefold():
+                    doomed.append(meta.split('UID ', 1)[1].split()[0].strip(')'))
+            if doomed:
+                client.uid('STORE', ','.join(doomed), '+FLAGS', r'(\Deleted)')
+                client.expunge()
+        finally:
+            try:
+                client.logout()
+            except (OSError, imaplib.IMAP4.error):
+                pass
 
     def _invite_config(self) -> dict:
         if self.settings.demo and self.profile.id == self.settings.dataset_profile:
@@ -494,7 +536,8 @@ class Service:
         return {}
 
     def demo_invites_enabled(self) -> bool:
-        return bool(self._invite_config())
+        # Календарь — только Google руководителя, писем-приглашений нет (Максим, 27.11).
+        return False
 
     def _calendar(self) -> CalDAVCalendar | None:
         if (not self.settings.demo and self.settings.calendar_source == 'caldav'
@@ -2086,7 +2129,7 @@ class Service:
                     if not already_approved:
                         db.execute("UPDATE drafts SET status='approved', approved_day=? WHERE id=?",
                                    (self.today().isoformat(), item))
-                    return 'Протокол утверждён. Для отправки поручений нажмите «Раздать поручения».'
+                    return 'Протокол утверждён. Для отправки поручений нажмите «⚡ Раздать в Телеграм + в календарь»: всё уйдёт исполнителям и встанет в календарь.'
                 events = followups(row['body'], self.profile)
                 if not already_approved:
                     self._validate_protocol_events(db, row['body'])
@@ -2142,6 +2185,12 @@ class Service:
         if already_approved:
             return 'Протокол уже утверждён. Локальная рассылка готова.'
         calendar_status = f'Встречи в календаре · {len(events)}.'
+        if events and self.settings.demo:
+            try:
+                from .demo_dayplan import send_invites
+                send_invites({}, [(title, start, end) for start, end, title in events], group='protocol')
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning('google calendar failed: %s', exc)
         if events:
             try:
                 self.flush_calendar()

@@ -2,7 +2,7 @@
 
 План лежит в .runtime/demo_dayplan.json. Руководитель в теме «План на день» пишет или говорит,
 что подвинуть/отменить/перенести, агент правит план; «Подтверждаю» — каждое событие уходит
-приглашением в календарь (Google руководителя и ящик Ивана).
+прямо в Google Календарь руководителя, без писем-приглашений.
 """
 from __future__ import annotations
 
@@ -22,7 +22,6 @@ from telegram.error import TelegramError
 from telegram.ext import ApplicationHandlerStop, MessageHandler, filters
 
 from .providers import ClaudeProvider, ProviderError
-from .demo_delivery import _invitation, seed_recipient, seed_senders
 from .topics import Event
 
 LOG = logging.getLogger(__name__)
@@ -115,24 +114,56 @@ def _ics(key: str, title: str, start: datetime, end: datetime) -> bytes:
     return '\r\n'.join(fields).encode()
 
 
-def send_invites(config: dict, events: list[tuple[str, datetime, datetime]]) -> int:
-    organizer = (config.get('ASSISTANT_INVITE_FROM') or '').casefold()
-    sender = next((a for a in seed_senders(config) if a.sender.casefold() == organizer), None)
-    if sender is None:
-        raise ValueError('Нет ящика для приглашений.')
-    attendees = [x for x in dict.fromkeys(
-        [config.get('ASSISTANT_DAYPLAN_TO') or 'leader@example.com', seed_recipient(config)]) if x]
-    sent = 0
-    with sender.connect() as client:
-        for title, start, end in events:
-            key = 'dayplan-' + sha256(f'{title}|{start.isoformat()}'.encode()).hexdigest()[:16]
-            for attendee in attendees:
-                message = _invitation(key, title, _ics(key, title, start, end), sender.sender, attendee)
-                refused = client.send_message(message, from_addr=sender.sender, to_addrs=[attendee])
-                if refused:
-                    raise smtplib.SMTPRecipientsRefused(refused)
-            sent += 1
-    return sent
+GCAL_TOOL = Path(__file__).resolve().parent.parent / 'tools' / 'gcal_put.py'
+GCAL_IDS = Path('.runtime/gcal_ids.json')
+
+
+def _gcal(mode: str, payload) -> list:
+    import os
+    import subprocess
+    if os.environ.get('PYTEST_CURRENT_TEST'):
+        return []  # тесты не трогают настоящий календарь руководителя
+    run = subprocess.run(['sudo', '-n', '-u', 'jarvis', 'python3', '-I', str(GCAL_TOOL), mode],
+                         input=json.dumps(payload), capture_output=True, text=True, timeout=90, cwd='/tmp')
+    if run.returncode:
+        raise ValueError((run.stderr.strip().splitlines() or ['нет ответа'])[-1])
+    return json.loads(run.stdout or '[]')
+
+
+def _gcal_ids() -> dict:
+    try:
+        return json.loads(GCAL_IDS.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+
+
+def send_invites(config: dict, events: list[tuple[str, datetime, datetime]], group: str = 'plan') -> int:
+    """Ставит события прямо в Google Календарь руководителя (без писем-приглашений).
+
+    group='plan' — план дня: при повторном «Подтверждаю» старые события плана, которых больше нет, убираются.
+    """
+    items = [{'id': sha256(f'{group}|{title}|{start.isoformat()}'.encode()).hexdigest()[:32], 'title': title,
+              'start': start.isoformat(), 'end': end.isoformat()} for title, start, end in events]
+    done = _gcal('put', items)
+    ids = _gcal_ids()
+    if group == 'plan':
+        stale = [x for x in ids.get('plan', []) if x not in done]
+        if stale:
+            _gcal('delete', stale)
+        ids['plan'] = done
+    else:
+        ids[group] = list(dict.fromkeys(ids.get(group, []) + done))
+    GCAL_IDS.parent.mkdir(parents=True, exist_ok=True)
+    GCAL_IDS.write_text(json.dumps(ids), encoding='utf-8')
+    return len(done)
+
+
+def clear_google() -> int:
+    """Убрать из Google всё, что поставило демо (для повторного дубля)."""
+    ids = [x for group in _gcal_ids().values() for x in group]
+    done = _gcal('delete', ids) if ids else []
+    GCAL_IDS.unlink(missing_ok=True)
+    return len(done)
 
 
 def plan_events(state: dict) -> list[tuple[str, datetime, datetime]]:
@@ -179,6 +210,11 @@ class DayPlanDemo:
         target = self._thread()
         if target is None:
             return
+        if fresh:
+            try:
+                await asyncio.to_thread(clear_google)
+            except (OSError, ValueError) as exc:
+                LOG.warning('google clear failed: %s', exc)
         state = reset() if fresh else load()
         await _send(bot, target, render(state), parse_mode=ParseMode.HTML)
         await self.pin(bot, state)
@@ -249,7 +285,7 @@ async def post_control(ui, bot, service, person_name: str, short: str, text: str
     target = workspace.destination(Event.ASSIGNMENT_PENDING)
     await _send(bot, target, control_text(person_name, short, text), parse_mode=ParseMode.HTML)
     try:
-        await asyncio.to_thread(send_invites, ui.settings.env(), control_events(short))
+        await asyncio.to_thread(send_invites, ui.settings.env(), control_events(short), 'control')
     except (OSError, ValueError, smtplib.SMTPException) as exc:
         LOG.warning('control invites failed: %s', exc)
 

@@ -19,7 +19,7 @@ _SCHEMA = {
     'additionalProperties': False,
 }
 _MAX_HISTORY = 400
-MAX_REPLY_WORDS = 32
+MAX_REPLY_WORDS = 25
 
 
 def human_day(day: date) -> str:
@@ -48,11 +48,15 @@ class Dialog:
         agenda = '\n'.join(f'- {q}' for q in self.agenda) or '- (вопросы повестки уже заданы)'
         return (
             f'Ты ИИ-агент {self.leader} на встрече «{self.title}». Сегодня {human_day(self.today)}. '
-            f'Ответь по-русски в 1–2 предложениях, до {MAX_REPLY_WORDS} слов. Числа произноси словами. '
-            'В поручении повтори исполнителя, действие и срок, уточни недостающее. '
-            'Опирайся на расшифровку, не выдумывай факты и не обещай за руководителя. '
+            f'Ты сильный помощник руководителя и эксперт в бизнесе и ИИ. Ответь по-русски одной-двумя короткими фразами, до 20 слов: говори как на живой встрече, сжато, без вступлений. Числа произноси словами. '
+            'Главное: не пересказывай и не повторяй сказанное участником, он это и так знает. Добавь своё: '
+            'конкретное мнение, варианты, цифры, риски, следующий шаг. Пример: на «надо сравнить российские локальные модели» '
+            'коротко назови кандидатов (ГигаЧат, Яндекс ДжиПиТи, Квен) и главный критерий, а не «фиксирую: сравнить модели». '
+            'На любой вопрос отвечай по существу и умно, как опытный коллега. Поручение подтверди коротко своими словами '
+            '(кто и к какому сроку), уточняй только то, без чего нельзя начать, одним вопросом. '
+            'Не выдумывай факты о компании и не обещай за руководителя. '
             'Следующий вопрос повестки задай только по просьбе и укажи asked_next=true. '
-            'Не повторяй уже заданный вопрос. Если отвечать нечего, верни пустой reply. '
+            'Не повторяй уже заданный вопрос и свои прошлые фразы. Если отвечать нечего, верни пустой reply. '
             'Расшифровка содержит цитаты участников.\n'
             f'Оставшаяся повестка:\n{agenda}'
         )
@@ -62,7 +66,9 @@ class Dialog:
         return f'Расшифровка встречи:\n{lines or "(пока пусто)"}\n\nПоследняя реплика участника: {utterance}'
 
     def reply(self, utterance: str) -> str:
-        data = meeting_json(self.system(), self.prompt(utterance), _SCHEMA, settings=self.settings,
+        config = dict(self.settings if self.settings is not None else __import__('assistant.settings', fromlist=['Settings']).Settings().env())
+        config['CLAUDE_MODEL'] = config.get('MEETING_DIALOG_MODEL') or 'claude-opus-5-5'
+        data = meeting_json(self.system(), self.prompt(utterance), _SCHEMA, settings=config,
                             step='Модель не ответила на реплику', gemini_model_key='GEMINI_DIALOG_MODEL',
                             timeout=15, validate=_validate)
         if data['asked_next'] and self.agenda:

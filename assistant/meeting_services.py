@@ -264,7 +264,7 @@ class Voice:
         import subprocess
 
         if self.speechkit_key:
-            body = json.dumps({'text': text, 'hints': [{'voice': self.voice}, {'speed': 1.5}],
+            body = json.dumps({'text': text, 'hints': [{'voice': self.voice}, {'speed': float(os.environ.get('MEETING_TTS_SPEED') or 1.15)}],
                                'outputAudioSpec': {'containerAudio': {'containerAudioType': 'MP3'}}}).encode()
             request = Request('https://tts.api.cloud.yandex.net/tts/v3/utteranceSynthesis', data=body,
                               headers={'Authorization': f'Api-Key {self.speechkit_key}',
