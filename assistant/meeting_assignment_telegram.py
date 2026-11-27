@@ -329,6 +329,13 @@ class TelegramMeetingAssignments:
         message, chat, user = update.effective_message, update.effective_chat, update.effective_user
         flow = MeetingAssignments(service)
         tasks = await asyncio.to_thread(flow.reply_tasks, user.id, chat.id, quoted, team=team)
+        if team and not tasks:
+            # A plain message in the team topic (no reply) still answers the newest open assignment.
+            latest = await asyncio.to_thread(flow.latest_team_tasks, chat.id)
+            if len(latest) == 1:
+                tasks, quoted = (latest[0][0],), latest[0][1]
+            elif latest:
+                tasks = tuple(task for task, _ in latest)
         if tasks is None or (chat.id != user.id and not tasks):
             return
         target = _target(chat.id, thread)

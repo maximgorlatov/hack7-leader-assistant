@@ -378,8 +378,22 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
             if await leave_control(page):
                 absent_at = None
             else:
+                if absent_at is None:
+                    try:
+                        await page.screenshot(path=str(folder / f'absent-{int(now)}.png'))
+                    except BrowserError:
+                        pass
+                    print('Кнопка выхода не видна — закрываю всплывающие окна', flush=True)
+                try:
+                    await page.keyboard.press('Escape')
+                    popup = await visible((page.get_by_role('button', name=re.compile(
+                        r'^(?:Понятно|Хорошо|ОК|OK|Закрыть|Продолжить|Остаться|Я здесь)$', re.I)),))
+                    if popup:
+                        await popup.click(timeout=1000)
+                except BrowserError:
+                    pass
                 absent_at = absent_at or now
-                if now - absent_at >= 3:
+                if now - absent_at >= 90:
                     stop.set(absent_at)
                     break
             status = await media_frame(page).evaluate('() => window.meetingMedia.status()')

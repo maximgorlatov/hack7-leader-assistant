@@ -184,7 +184,10 @@ class MeetingAssignments:
         if request.at:
             # Explicit times can be outside working hours, but must still be free.
             if requested <= now or overlaps(requested, requested + _DURATION, occupied):
-                suggestion = f' Свободно в {alternative:%H:%M}.' if alternative else ''
+                if alternative:
+                    # No questions to the manager: take the nearest free slot that day.
+                    return self._with_check(alternative, now, request, available_slots)
+                suggestion = ''
                 raise Clarify(f'{when(requested)} занято.{suggestion} На какое время поставить встречу?',
                               request.meeting_span, prefix='Следующая встреча ', day=day)
             start = requested
@@ -193,6 +196,11 @@ class MeetingAssignments:
         else:
             raise Clarify(f'На {day:%d.%m} нет свободного получаса после 11:00. Когда назначить встречу?',
                           request.meeting_span, prefix='Следующая встреча ')
+        return self._with_check(start, now, request, available_slots)
+
+    @staticmethod
+    def _with_check(start, now, request, available_slots):
+        zone = start.tzinfo
         # Prefer 18:00. For a late send, look a little later the same evening.
         earliest = datetime.combine(now.date(), time(18), zone)
         evening_end = datetime.combine(now.date(), time(23, 59), zone)
@@ -255,19 +263,35 @@ class MeetingAssignments:
             if section not in ('Предложенные поручения', 'Поручения') or not line.lstrip().startswith('- '):
                 continue
             match = re.search(r'исполнитель:\s*([^;]+)', line, re.I)
-            if not match:
+            if not match or re.match(r'\s*(не\s|нет\b|—|-|\?|агент|ии-агент|tbd)', match.group(1), re.I):
+                # Без исполнителя поручение не раздаётся: оно уже в «Ждут вашего решения».
                 continue
             text = re.sub(r'^-\s*(\[[ xX]\]\s*)?', '', line.strip()).split(';')[0]
             text = re.sub(r'⟨[^⟩]*⟩', '', text)
             text = re.sub(r'\([^)]*\)', '', text)
-            text = re.sub(r'^открытый вопрос:\s*(вопрос\s+)?', 'проработать вопрос ', text.strip(), flags=re.I)
+            text = re.sub(r'^открытый вопрос:\s*(вопрос\s+)?', '', text.strip(), flags=re.I)
             # Парсер принимает слова с заглавной за имена: «ИИ-модели» → «модели».
             text = re.sub(r'ИИ-', '', text).replace(' ИИ ', ' ').strip(' .')
             if text:
-                orders.append(f'{match.group(1).strip()} — {text[0].lower()}{text[1:]}.')
-        if not orders:
+                orders.append(f'{match.group(1).strip()} — {text.lower()}.')  # заглавные в тексте задачи парсер принимает за имена («Т-Про»)
+        # Кнопка не задаёт вопросов: поручение, на котором парсер спотыкается, укорачиваем до первой запятой,
+        # а если и так не выходит — пропускаем (оно остаётся в протоколе для ручной раздачи).
+        from .meeting_assignment_parse import Clarify, parse
+        organization = self.service.organization()
+        now = self.service.clock().astimezone(self.service.profile.timezone)
+        tail = ' Встречаемся в понедельник в одиннадцать утра.'
+        clean = []
+        for order in orders:
+            for variant in (order, order.split(',')[0].rstrip('.') + '.'):
+                try:
+                    parse(' '.join(clean + [variant]) + tail, organization, self.service.profile.id, now)
+                except (Clarify, ValueError):
+                    continue
+                clean.append(variant)
+                break
+        if not clean:
             raise ValueError('В протоколе нет поручений с исполнителями. Нажмите «Раздать поручения» и назовите их.')
-        return ' '.join(orders) + ' Встречаемся в понедельник в одиннадцать утра.'
+        return ' '.join(clean) + tail
 
     def plan(self, protocol: int, revision: int) -> Plan:
         with self.service.database() as db:
@@ -306,6 +330,7 @@ class MeetingAssignments:
         service = self.service
         organization = service.organization()
         now = service.clock().astimezone(service.profile.timezone)
+        gcal_events: list = []
         with service.database() as db, Registry(db, service.profile, HashEmbeddings()) as registry:
             self._schema(db)
             with db:
@@ -363,7 +388,10 @@ class MeetingAssignments:
                     tracker.start(task_id, task.text, task.person, short_name(task.name), due=min(plan.check, task.due))
 
                 names = ', '.join(dict.fromkeys(task.name for task in plan.tasks))
-                invite = service.demo_invites_enabled()
+                # Календарь — только Google руководителя, без писем-приглашений (Максим, 27.11).
+                invite = False
+                gcal_events = [(f'{CHECKPOINT_TITLE} — ждём ответы: {names}', plan.check, plan.check + _CHECK_DURATION),
+                               (MEETING_TITLE, plan.start, plan.start + _DURATION)]
                 queue_event(db, f'voice:{protocol}:check', f'{CHECKPOINT_TITLE} — ждём ответы: {names}',
                             plan.check, plan.check + _CHECK_DURATION, now, 'followup', invite=invite)
                 queue_event(db, f'voice:{protocol}:meeting', MEETING_TITLE, plan.start, plan.start + _DURATION, now,
@@ -372,6 +400,13 @@ class MeetingAssignments:
                            (report_chat, report_thread, protocol))
                 service._event(db, 'assignments_dispatched', f'Подтверждено поручений со встречи · {len(plan.tasks)}')
             materialize(db, service.directory)
+        if gcal_events:
+            try:
+                from .demo_dayplan import send_invites
+                send_invites({}, gcal_events, group='assign')
+            except Exception as exc:  # noqa: BLE001 — календарь не должен ронять раздачу поручений
+                import logging
+                logging.getLogger(__name__).warning('google calendar failed: %s', exc)
         return plan
 
     def materialize(self) -> None:
@@ -531,6 +566,23 @@ class MeetingAssignments:
                 'SELECT d.task FROM voice_deliveries d JOIN followup_tasks f ON f.task_id=d.task '
                 'WHERE d.assignee=? AND d.delivered_chat IS NOT NULL AND f.stopped=0', (person,)
             )) if self._has_followups(db) else ()
+
+    def latest_team_tasks(self, chat: int) -> tuple[tuple[str, int], ...]:
+        """Open team tasks of the newest protocol: (task, team message) for a reply without quoting."""
+        with self.service.database() as db:
+            self._schema(db)
+            if not self._has_followups(db):
+                return ()
+            rows = db.execute(
+                'SELECT target.task, MIN(target.message) AS message, d.protocol FROM voice_reply_targets target '
+                'JOIN voice_deliveries d ON d.task=target.task '
+                'JOIN followup_tasks f ON f.task_id=target.task AND f.stopped=0 '
+                'WHERE target.chat=? GROUP BY target.task ORDER BY d.protocol DESC', (chat,),
+            ).fetchall()
+            if not rows:
+                return ()
+            newest = rows[0]['protocol']
+            return tuple((row['task'], row['message']) for row in rows if row['protocol'] == newest)
 
     def _employee(self, db, user: int) -> str | None:
         configured = self.service.settings.chats()

@@ -260,8 +260,9 @@ def test_telegram_protocol_voice_or_text_to_escalation(tmp_path, monkeypatch, vo
         assert fallback.message_thread_id == 6
         await handler.message(update(bot, sender=OTHER_MEMBER, chat=GROUP, thread=4,
                                      text='Подмена из другой темы', quoted=fallback), context)
-        await handler.message(update(bot, sender=DIMA, chat=GROUP, thread=6,
-                                     text='Без ответа на сообщение'), context)
+        await handled(handler.message(update(bot, sender=DIMA, chat=GROUP, thread=6,
+                                             text='Без ответа на сообщение'), context))
+        assert 'Ответьте на сообщение' in bot.messages[-1].text
         await handled(handler.message(update(bot, sender=DIMA, chat=GROUP, thread=6,
                                              text='Партнёры ответили', quoted=fallback), context))
         with service.database() as db:
