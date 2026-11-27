@@ -25,7 +25,11 @@ from openpyxl.workbook.properties import CalcProperties
 from openpyxl.utils import get_column_letter
 
 DATE = "27.11.2026"
-RATE_DATE = "26.11.2026"  # шаблон организатора: курс ЦБ РФ на 26.11.2026
+RATE_DATE = "26.11.2026"
+TEMPLATE_TITLE = "ИИкузница 2026 — калькулятор экономики решения"
+TEMPLATE_HINT = ("Строка на каждый шаг агента, который вызывает модель. Токены — по замеру на вашем демо. "
+                 "Цена — за 1 млн токенов (если в прайсе за 1000 — умножьте на 1000). Своя модель на своих "
+                 "серверах: цена 0, затраты на серверы опишите в комментарии.")  # шаблон организатора: курс ЦБ РФ на 26.11.2026
 DIGITS = "#,##0.00"
 COST = "#,##0.0000"
 SONNET = "Claude Sonnet 5"
@@ -336,12 +340,17 @@ def clone_template(book, base, title):
 def populate_template(w, key, giga=False):
     m = "'Токены'!"
     t = "'Тарифы'!"
-    w["A1"] = w["A1"].value + " · " + w.title
-    w["A3"] = f"Курс Банка России на {RATE_DATE}, ₽ за 1 $ →"
+    if w.title == "Расчёт":  # лист организатора — с его заголовком и подсказкой
+        w["A1"] = TEMPLATE_TITLE
+        w["A6"] = TEMPLATE_HINT
+    else:
+        w["A1"] = TEMPLATE_TITLE + " · " + w.title
+    w["A3"] = f"Курс доллара — курс ЦБ РФ на {RATE_DATE}, ₽ за 1 $ (нужен, если цена модели в $) →"
     w["I3"] = f"={t}B2"
     w["I3"].number_format = "0.0000"
     w.sheet_view.showGridLines = False
-    w["A6"] = "Один запрос = один указанный сценарий. Жёлтые ячейки заполняются из листов «Токены» и «Тарифы»."
+    if w.title != "Расчёт":
+        w["A6"] = "Один запрос = один указанный сценарий. Жёлтые ячейки заполняются из листов «Токены» и «Тарифы»."
     for cells in ("A1:J1", "A2:J2", "A3:H3", "A5:J5", "A6:J6", "A16:J16"):
         w.merge_cells(cells)
     w.row_dimensions[1].height = 24
@@ -565,6 +574,7 @@ def build(template, output, measures):
     rates_sheet(book.create_sheet("Тарифы", 2))
     if tokens is None:
         token_sheet(book.create_sheet("Токены", 3), measures)
+    book.move_sheet("Расчёт", offset=-book.index(book["Расчёт"]))  # первым — лист по шаблону организатора
     book.active = 0
     book.calculation = CalcProperties(calcMode="auto", fullCalcOnLoad=True)
     book.save(output)

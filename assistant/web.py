@@ -7,7 +7,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfoNotFoundError
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from starlette.concurrency import run_in_threadpool
@@ -131,8 +131,18 @@ def create_app(settings: Settings | None = None, *, lifespan=None) -> FastAPI:
         return dict(profiles=all_profiles, profile=service.profile,
                     metrics=service.metrics(), events=service.events())
 
+    def signed_in() -> RedirectResponse:
+        response = RedirectResponse('/', status_code=303)
+        # lax: вход по ссылке из мессенджера — переход с другого сайта, strict-кука не дошла бы до '/'
+        response.set_cookie(COOKIES, session, httponly=True, secure=secure, samesite='lax', max_age=8 * 3600)
+        return response
+
     @app.get('/login', response_class=HTMLResponse)
-    def login_form() -> HTMLResponse:
+    def login_form(token_param: str = Query('', alias='token')):
+        if token_param:
+            if hmac.compare_digest(token_param.encode(), token.encode()):
+                return signed_in()
+            return render('login.html', status_code=401, error='Неверный токен.')
         return render('login.html')
 
     @app.post('/login', response_class=HTMLResponse)
@@ -141,9 +151,7 @@ def create_app(settings: Settings | None = None, *, lifespan=None) -> FastAPI:
             password = str(form.get('token', ''))
         if not hmac.compare_digest(password.encode(), token.encode()):
             return render('login.html', status_code=401, error='Неверный токен.')
-        response = RedirectResponse('/', status_code=303)
-        response.set_cookie(COOKIES, session, httponly=True, secure=secure, samesite='strict', max_age=8 * 3600)
-        return response
+        return signed_in()
 
     @app.get('/', response_class=HTMLResponse)
     def index(request: Request, profile: str | None = None):
