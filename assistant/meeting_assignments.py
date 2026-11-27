@@ -161,6 +161,21 @@ class MeetingAssignments:
 
     def _schema(self, db) -> None:
         db.executescript(_SCHEMA)
+        db.execute('CREATE TABLE IF NOT EXISTS employee_messages (id INTEGER PRIMARY KEY, at TEXT NOT NULL, '
+                   'person TEXT NOT NULL, name TEXT NOT NULL, text TEXT NOT NULL, about TEXT NOT NULL)')
+
+    def note_message(self, user: int, text: str, about: str = '') -> str | None:
+        """Сообщение сотрудника вне открытого поручения: запоминаем, чтобы помощник мог ответить руководителю."""
+        service = self.service
+        with service.database() as db, db:
+            self._schema(db)
+            person = self._employee(db, user)
+            found = service.organization().resolve(person) if person else None
+            if found is None:
+                return None
+            db.execute('INSERT INTO employee_messages (at, person, name, text, about) VALUES (?, ?, ?, ?, ?)',
+                       (service.clock().isoformat(timespec='minutes'), found.id, found.name, text, about))
+            return found.name
 
     def protocol_message(self, chat: int, thread: int, message: int, protocol: int) -> None:
         with self.service.database() as db, db:
@@ -595,10 +610,19 @@ class MeetingAssignments:
                 ))
             if chat != user:
                 return ()
-            return tuple(row['task'] for row in db.execute(
-                'SELECT d.task FROM voice_deliveries d JOIN followup_tasks f ON f.task_id=d.task '
-                'WHERE d.assignee=? AND d.delivered_chat IS NOT NULL AND f.stopped=0', (person,)
-            )) if self._has_followups(db) else ()
+            if not self._has_followups(db):
+                return ()
+            # Без цитаты: поручения этому человеку из последнего протокола. Уже отвеченные тоже —
+            # второе сообщение («готово» после «ок») привязывается к тому же поручению.
+            rows = db.execute(
+                'SELECT d.task, d.protocol, f.stopped FROM voice_deliveries d JOIN followup_tasks f ON f.task_id=d.task '
+                'WHERE d.assignee=? AND d.delivered_chat IS NOT NULL ORDER BY d.protocol DESC', (person,)
+            ).fetchall()
+            if not rows:
+                return ()
+            newest = [row for row in rows if row['protocol'] == rows[0]['protocol']]
+            open_ = [row['task'] for row in newest if not row['stopped']]
+            return tuple(open_) if open_ else tuple(row['task'] for row in newest)
 
     def latest_team_tasks(self, chat: int) -> tuple[tuple[str, int], ...]:
         """Open team tasks of the newest protocol: (task, team message) for a reply without quoting."""
@@ -625,8 +649,20 @@ class MeetingAssignments:
         row = db.execute('SELECT person FROM voice_people WHERE telegram_chat_id=?', (user,)).fetchone()
         return row['person'] if row and row['person'] not in configured.values() else None
 
+    def person_name(self, user: int) -> str | None:
+        with self.service.database() as db:
+            self._schema(db)
+            person = self._employee(db, user)
+        found = self.service.organization().resolve(person) if person else None
+        return found.name if found else None
+
+    def task_brief(self, task: str) -> tuple[str, str]:
+        with self.service.database() as db:
+            row = db.execute('SELECT title, name FROM followup_tasks WHERE task_id=?', (task,)).fetchone()
+        return (row['title'], row['name']) if row else ('', '')
+
     def reply(self, user: int, task: str, event: str, text: str, *,
-              team_target: tuple[int, int] | None = None) -> None:
+              team_target: tuple[int, int] | None = None, understood=None) -> None:
         service = self.service
         with service.database() as db, db:
             self._schema(db)
@@ -643,7 +679,11 @@ class MeetingAssignments:
                 ).fetchone()
             if row is None:
                 raise ValueError('Ответ доступен только исполнителю этого поручения.')
-            service._followup(db).receive(task, row['assignee'], event, text)
+            if understood is None:
+                service._followup(db).receive(task, row['assignee'], event, text)
+            else:
+                service._followup(db).receive(task, row['assignee'], event, text, summary=understood.for_leader(),
+                                              next_step=understood.next_step)
 
     def pending_reports(self, protocol: int | None = None):
         with self.service.database() as db:

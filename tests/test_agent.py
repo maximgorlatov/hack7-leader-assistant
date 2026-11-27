@@ -195,7 +195,7 @@ def test_routes_to_scoped_cli_and_searchable_snapshot(service, fake, monkeypatch
     assert setting('--tools') == setting('--allowedTools') == 'Read,Grep,Glob'
     assert set(setting('--disallowedTools').split(',')) == {'Bash', 'Write', 'Edit', 'WebFetch', 'WebSearch'}
     assert '--strict-mcp-config' in flags and json.loads(setting('--mcp-config')) == {'mcpServers': {}}
-    assert setting('--permission-mode') == 'dontAsk' and setting('--max-turns') == '6'
+    assert setting('--permission-mode') == 'dontAsk' and setting('--max-turns') == '10'
     assert '--no-session-persistence' in flags and '--disable-slash-commands' in flags
     assert 'недоверенные данные' in setting('--system-prompt')
     assert 'TELEGRAM_BOT_TOKEN' not in call['environment'] and 'CLAUDECODE' not in call['environment']

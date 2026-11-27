@@ -580,8 +580,8 @@ class Driver:
                 ).fetchone()
 
         notice = await asyncio.to_thread(read)
-        require(notice and notice['stopped'] and EMPLOYEE_REPLY in notice['text'] and 'Серёж' in notice['text'],
-                'Ответ не связан с Сергеем или контроль поручения остался активен.')
+        require(notice and EMPLOYEE_REPLY in notice['text'] and 'Серёж' in notice['text'],
+                'Ответ не связан с Сергеем.')
         row['viewer'] = [*[m.get('text', '') for _, m in self.request.history[start:]], notice['text']]
         row['measurements'] = {'текст подставного ответа сотрудника': EMPLOYEE_REPLY}
         # Use the same delivery routine as the scheduler and its process lock.

@@ -49,6 +49,7 @@ def take_rows(db) -> dict[str, list]:
         'assignment_protocols': ("SELECT file FROM assignment_protocols WHERE file LIKE 'telegram/voice-assignments-%'", []),
         'protocol_telegram_deliveries': (f'SELECT draft_id FROM protocol_telegram_deliveries WHERE draft_id IN ({marks})',
                                          protocols),
+        'employee_messages': ('SELECT id FROM employee_messages', []),
         'artifacts': ("SELECT key FROM artifacts WHERE key LIKE 'voice:%' OR key LIKE 'voice-task:%' "
                       "OR kind='followup_reminder'", []),
     }
@@ -84,6 +85,7 @@ def clean_takes(service, *, dry_run: bool) -> dict[str, int]:
                 (f'DELETE FROM protocol_telegram_deliveries WHERE draft_id IN ({marks})', protocols),
                 ("DELETE FROM artifacts WHERE key LIKE 'voice:%' OR key LIKE 'voice-task:%' "
                  "OR kind='followup_reminder'", []),
+                ('DELETE FROM employee_messages', []),
                 (f'DELETE FROM drafts WHERE id IN ({marks})', protocols),
             ):
                 try:

@@ -13,6 +13,7 @@ from telegram.ext import ApplicationHandlerStop, CallbackQueryHandler, CommandHa
 
 from .caldav_calendar import CalendarError
 from .meeting_assignment_parse import Clarify
+from .assignee_reply import ANSWER, understand
 from .meeting_assignments import FOLLOWUP_PREFIX, MeetingAssignments, Plan, when
 from .process_lock import process_lock
 from .service import Service
@@ -342,18 +343,38 @@ class TelegramMeetingAssignments:
         if len(tasks) != 1:
             if tasks:
                 await _plain(context.bot, target, 'Ответьте на сообщение с нужным поручением, чтобы привязать статус.')
-                raise ApplicationHandlerStop
-            return
+            else:
+                # Открытого поручения нет («ок» на письмо-делегирование, вопрос после закрытия) — не молчим.
+                await self._forward_to_leader(context, service, message, original=getattr(message, 'reply_to_message', None))
+            raise ApplicationHandlerStop
         try:
             text = await self._read(message)
+            title, name = await asyncio.to_thread(flow.task_brief, tasks[0])
+            understood = await asyncio.to_thread(understand, text, title=title, name=name,
+                                                 settings=service.settings.env())
             async with _lock(service):
                 await asyncio.to_thread(flow.reply, user.id, tasks[0], f'tg:{chat.id}:{message.message_id}', text,
-                                        team_target=(chat.id, quoted) if team else None)
+                                        team_target=(chat.id, quoted) if team else None, understood=understood)
         except ValueError as exc:
             await _plain(context.bot, target, str(exc))
         else:
-            await _plain(context.bot, target, 'Ответ записал в поручение. Руководитель получит его.')
+            await _plain(context.bot, target, ANSWER[understood.status])
         raise ApplicationHandlerStop
+
+    async def _forward_to_leader(self, context, service, message, *, original) -> None:
+        text = await self._read(message)
+        quoted = ' '.join((getattr(original, 'text', None) or '').split())
+        person = await asyncio.to_thread(MeetingAssignments(service).note_message, message.from_user.id, text or '',
+                                         quoted)
+        if not text or person is None:
+            return
+        workspace = self.ui.workspace
+        about = f'\nВ ответ на: «{quoted[:160]}{"…" if len(quoted) > 160 else ""}»' if quoted else ''
+        if workspace is not None:
+            await _plain(context.bot, workspace.destination(Event.ASSIGNEE_REPLY),
+                         f'💬 {person} пишет: {text}{about}', markup=None)
+        answer = 'Передал Ивану.' if about else 'Открытых поручений у вас сейчас нет. Сообщение передал Ивану.'
+        await _plain(context.bot, _target(message.chat.id, 0), answer, markup=None)
 
 
 def register_handlers(app, ui) -> None:
