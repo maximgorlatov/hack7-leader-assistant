@@ -25,12 +25,13 @@ from openpyxl.workbook.properties import CalcProperties
 from openpyxl.utils import get_column_letter
 
 DATE = "27.11.2026"
+RATE_DATE = "26.11.2026"  # шаблон организатора: курс ЦБ РФ на 26.11.2026
 DIGITS = "#,##0.00"
 COST = "#,##0.0000"
 SONNET = "Claude Sonnet 5"
 GIGA = "GigaChat Lite"
 SOURCES = {
-    "cbr": "https://www.cbr.ru/currency_base/daily/?UniDbQuery.Posted=True&UniDbQuery.To=27.11.2026",
+    "cbr": "https://www.cbr.ru/currency_base/daily/?UniDbQuery.Posted=True&UniDbQuery.To=26.11.2026",
     "claude": "https://platform.claude.com/docs/en/about-claude/pricing#model-pricing",
     "giga": "https://developers.sber.ru/docs/ru/gigachat/tariffs/legal-tariffs",
     "deepgram": "https://deepgram.com/pricing#speech-to-text",
@@ -203,7 +204,7 @@ def measure(project, materials, count):
 def rates_sheet(w):
     rows = [
         ("Тарифы на " + DATE, "Значение", "Единица", "Источник / допущение"),
-        ("Банк России", 82.1265, "₽ за USD", "cbr"),
+        ("Банк России на " + RATE_DATE, 82.313, "₽ за USD", "cbr"),
         ("НДС РФ", .22, "доля", "vat"),
         (SONNET + " · вход", 2, "$ / млн токенов", "claude"),
         (SONNET + " · выход", 10, "$ / млн токенов", "claude"),
@@ -336,7 +337,7 @@ def populate_template(w, key, giga=False):
     m = "'Токены'!"
     t = "'Тарифы'!"
     w["A1"] = w["A1"].value + " · " + w.title
-    w["A3"] = f"Курс Банка России на {DATE}, ₽ за 1 $ →"
+    w["A3"] = f"Курс Банка России на {RATE_DATE}, ₽ за 1 $ →"
     w["I3"] = f"={t}B2"
     w["I3"].number_format = "0.0000"
     w.sheet_view.showGridLines = False
