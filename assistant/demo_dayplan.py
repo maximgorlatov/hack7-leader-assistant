@@ -181,6 +181,15 @@ class DayPlanDemo:
             return
         state = reset() if fresh else load()
         await _send(bot, target, render(state), parse_mode=ParseMode.HTML)
+        await self.pin(bot, state)
+
+    async def pin(self, bot, state: dict) -> None:
+        workspace = self.ui.workspace
+        if workspace and workspace.plan_path:
+            try:
+                await workspace.publish_plan(bot, workspace.plan_path, render(state))
+            except (TelegramError, ValueError, OSError) as exc:
+                LOG.warning('dayplan pin failed: %s', exc)
 
     async def message(self, update, context) -> None:
         from .bot import _send, _text
@@ -212,6 +221,7 @@ class DayPlanDemo:
             state = {**state, 'confirmed': True, 'note': f'Утверждено в {datetime.now(MOSCOW):%H:%M}'}
             save(state)
             await _send(context.bot, target, render(state), parse_mode=ParseMode.HTML)
+            await self.pin(context.bot, state)
             LOG.info('dayplan confirmed, %s events', count)
             raise ApplicationHandlerStop
         try:
@@ -226,6 +236,7 @@ class DayPlanDemo:
             raise ApplicationHandlerStop
         save(state)
         await _send(context.bot, target, render(state), parse_mode=ParseMode.HTML)
+        await self.pin(context.bot, state)
         raise ApplicationHandlerStop
 
 

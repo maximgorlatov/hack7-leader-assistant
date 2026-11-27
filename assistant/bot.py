@@ -231,6 +231,12 @@ async def _send_chat_offers(bot: Bot, chat: Target, service: Service, reply: Cha
 async def send_plan(bot: Bot, chat: Target, service: Service, *, expanded_day: date | None = None,
                     workspace: Workspace | None = None, cards: bool = True, interactive: bool = True,
                     prepared: tuple[MorningPlan, dict[str, int]] | None = None) -> None:
+    if (workspace is not None and expanded_day is None and service.settings.demo
+            and demo_dayplan.PATH.is_file()):
+        # Демо-съёмка: закреплённый план = демо-план на сегодня, планировщик его не перетирает.
+        path = workspace.plan_path or service.directory / 'telegram-plan.json'
+        await workspace.publish_plan(bot, path, demo_dayplan.render(demo_dayplan.load()))
+        return
     plan, ids = prepared if prepared is not None else await asyncio.to_thread(service.plan, expanded_day)
     parts = render_telegram_html(plan)
     scope = _scope(service)
