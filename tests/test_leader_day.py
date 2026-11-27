@@ -63,6 +63,8 @@ class FakeTelegram:
             result = ME
         elif action == 'getFile':
             result = {'file_id': data['file_id'], 'file_unique_id': 'voice', 'file_path': 'voice-fixture.ogg'}
+        elif action == 'deleteMessage':
+            self.messages.pop(int(data['message_id']), None)
         elif action in {'sendMessage', 'editMessageText'}:
             chat_id, text = int(data['chat_id']), data['text']
             if data.get('parse_mode') == 'HTML':
@@ -93,7 +95,8 @@ class FakeTelegram:
             if text in message['text'] and message.get('message_thread_id') == thread:
                 if button is None or self.button(message, button):
                     return message
-        raise AssertionError(f'Нет сообщения {text!r} в теме {thread}')
+        seen = [m['text'][:80] for m in self.messages.values() if m.get('message_thread_id') == thread]
+        raise AssertionError(f'Нет сообщения {text!r} в теме {thread}: {seen}')
 
     def button(self, message, prefix):
         return next((item['callback_data'] for row in message.get('reply_markup', {}).get('inline_keyboard', ())

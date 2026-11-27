@@ -104,7 +104,7 @@ def test_seed_and_threaded_reply_from_the_demo_board(config, tmp_path, monkeypat
             for index in range(2):
                 await fake.say(app, 3, '/reset_mail_demo')
                 assert len(smtp) == index
-                summary = fake.find('80 непрочитанных', 3, button='l:open:0:')
+                summary = fake.find(f"{10 if index == 0 else 1} непрочитанных", 3, button='l:open:0:')
                 await fake.press(app, summary, 'l:open:0:')
                 first = fake.find(emails[0].subject, 3, button='m:approve:')
                 await fake.press(app, first, 'm:approve:')
@@ -154,9 +154,10 @@ def test_send_all_keeps_telegram_and_sends_tasks_and_calendar_invites(tmp_path, 
         await handled(handler.callback(approval, context))
         assert bot.find('Дима, привет.', chat=DIMA)
         assert bot.find('Поручения и приглашения отправлены', chat=GROUP)
-        assert len(smtp) == (5 if enabled else 0)
+        # Календарь — только Google руководителя, писем-приглашений нет (Максим, 27.11): уходят 3 поручения.
+        assert len(smtp) == (3 if enabled else 0)
         await handled(handler.callback(approval, context))
-        assert len(smtp) == (5 if enabled else 0)
+        assert len(smtp) == (3 if enabled else 0)
 
     run_async(scenario())
     assert len(tuple(service.directory.glob('calendar/*.ics'))) == 2
@@ -165,23 +166,7 @@ def test_send_all_keeps_telegram_and_sends_tasks_and_calendar_invites(tmp_path, 
         tasks = [(message, to) for message, to in smtp if message['From'] == IVAN]
         assert [to for _, to in tasks] == [(MAPPED,), (FALLBACK,), (FALLBACK,)]
         assert all(message['To'] == to[0] for message, to in tasks)
-        invites = [(message, to) for message, to in smtp if message['From'] == ORGANIZER]
-        assert len(invites) == 2
-        dates = {'20261127T180000': '20261127T181500', '20261130T110000': '20261130T113000'}
-        uids = set()
-        for message, to in invites:
-            assert to == (IVAN,) and message['To'] == IVAN
-            part = message.get_body(preferencelist=('calendar',))
-            assert part.get_param('method') == 'REQUEST'
-            lines = part.get_content().splitlines()
-            assert 'METHOD:REQUEST' in lines and 'TZID:Europe/Moscow' in lines
-            assert f'ORGANIZER:mailto:{ORGANIZER}' in lines
-            assert [line for line in lines if line.startswith('ATTENDEE')] == [f'ATTENDEE;RSVP=TRUE:mailto:{IVAN}']
-            start = next(line.split(':')[1] for line in lines if line.startswith('DTSTART;TZID='))
-            assert f'DTEND;TZID=Europe/Moscow:{dates[start]}' in lines
-            uids.add(next(line for line in lines if line.startswith('UID:')))
-        assert len(uids) == 2
-        assert all(any(uid in path.read_text() for path in service.directory.glob('calendar/*.ics')) for uid in uids)
+        assert not [message for message, _ in smtp if message['From'] == ORGANIZER]
 
 
 def test_protocol_event_with_empty_fallback_sends_only_the_invite(config, smtp):
@@ -193,7 +178,5 @@ def test_protocol_event_with_empty_fallback_sends_only_the_invite(config, smtp):
     service.approve_protocol(draft.id, draft.revision)
     service.flush_demo_mail()
     service.flush_calendar()
-    (invite, to), = smtp
-    assert invite['Subject'] == 'Сверка' and to == (IVAN,)
-    assert 'DTSTART;TZID=Europe/Moscow:20261130T120000' in invite.get_body(('calendar',)).get_content()
-    assert len(tuple(service.directory.glob('outbox/*.eml'))) == 1
+    # Писем-приглашений в демо нет: встреча уходит только в Google руководителя (Максим, 27.11).
+    assert not smtp

@@ -129,23 +129,50 @@ def include_dialog(folder: Path, segments: list[Segment]) -> list[Segment]:
     return [*segments, *additions] if additions else segments
 
 
+EXPERTISE = Path(__file__).resolve().parents[1] / 'config' / 'team_expertise.yaml'
+
+
+def _expertise() -> dict[str, str]:
+    """Optional «кто в чём разбирается» from profiles/team_expertise.yaml (name: text)."""
+    try:
+        import yaml
+        data = yaml.safe_load(EXPERTISE.read_text(encoding='utf-8')) or {}
+    except (OSError, ValueError, ImportError):
+        return {}
+    return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+
+
 def _roster_hint() -> str:
     """Team roster so open questions get a proposed owner (leader asked the agent to decide himself)."""
     import csv
     source = Path(__file__).resolve().parents[2] / 'materials_2611' / 'dataset' / 'org_structure.csv'
+    skills = _expertise()
     try:
         with source.open(encoding='utf-8') as handle:
-            people = [f"{row['name']} — {row['position']}" for row in csv.DictReader(handle)
-                      if row.get('role_for_leader') != 'руководитель']
+            rows = list(csv.DictReader(handle))
+        team = [f"{row['name']} — {row['position']}" + (f" ({skills[row['name']]})" if row['name'] in skills else '')
+                for row in rows if row.get('role_for_leader') == 'подчинённый']
+        peers = [f"{row['name']} — {row['position']}" for row in rows
+                 if row.get('role_for_leader') not in ('подчинённый', 'руководитель')]
     except (OSError, KeyError):
         return ''
-    return (' Сотрудники компании: ' + '; '.join(people) + '. '
-            'Если на встрече вопрос прямо назван открытым или оставлен без исполнителя, '
-            'сам выбери по должности самого подходящего сотрудника из этого списка и добавь пункт в tasks: '
+    if not team:
+        return ''
+    return (' Подчинённые Ивана (поручения даются только им): ' + '; '.join(team) + '. '
+            + ('Не подчинённые Ивана (коллеги и руководство, им не поручают, с ними только согласуют): '
+               + '; '.join(peers) + '. ' if peers else '')
+            + 'Если на встрече вопрос прямо назван открытым, оставлен без исполнителя или участники сказали '
+            '«раздаём задачи ответственным», сам разложи работу на 2–4 конкретных поручения и для каждого выбери '
+            'по должности и навыкам самого подходящего подчинённого. Разные по смыслу задачи — разным людям, '
+            'не отдавай всё одному. Если нужна позиция коллеги (ИТ, финансы, HR), поручи подчинённому согласовать '
+            'с ним, а не поручай коллеге напрямую; в тексте такой задачи называй коллегу должностью '
+            '(«согласовать с ИТ-директором»), без имени. Каждый такой пункт добавь в tasks: '
             'text начни со слов «Открытый вопрос:», owner — имя сотрудника, '
             'в конце text допиши «(исполнителя предложил агент: <почему, 3–6 слов>)». '
+            'Общий пункт «раздать задачи ответственным» отдельной задачей не пиши, вместо него — сами поручения. '
             'Такой пункт не требует подтверждения на встрече, Иван утвердит его в Telegram. '
-            'В open_questions коротко запиши «Утвердить исполнителя: <кто> — <вопрос>».')
+            'В open_questions коротко запиши «Утвердить исполнителя: <кто> — <вопрос>». '
+            'В резюме не пиши «спикер 0» и номера спикеров: «участник», «участники» или имя, если оно прозвучало.')
 
 
 def draft_protocol(transcript: dict, *, settings: dict | None = None) -> dict:

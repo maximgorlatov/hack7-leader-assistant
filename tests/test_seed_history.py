@@ -68,7 +68,10 @@ class FakeAPI(BaseRequest):
                 result['reply_markup'] = params['reply_markup']
             if 'text' in params:
                 result['text'] = params['text']
-        elif api_method in ('answerCallbackQuery', 'sendChatAction', 'pinChatMessage'):
+        elif api_method == 'deleteMessage':
+            self.messages.pop(params['message_id'], None)
+            result = True
+        elif api_method in ('answerCallbackQuery', 'sendChatAction', 'pinChatMessage', 'unpinChatMessage'):
             result = True
         else:
             raise AssertionError(f'Unexpected Bot API call {api_method}')
@@ -300,3 +303,46 @@ def test_seed_uses_moscow_date_and_rebases_the_entire_scenario(configured, tmp_p
     assert '7 декабря' not in output and '8 декабря' not in output
     draft, = Service(preview, 'p01').drafts()
     assert 'срок: 2026-11-27' in draft.body and 'срок: 2026-11-28' in draft.body
+
+
+def test_every_button_after_seed_answers(configured, tmp_path, caplog):
+    """Обходчик по засеянной истории: поручения, просрочки, план, почта. Ни одна кнопка не ломается."""
+    import logging
+    settings, workspace, api = configured
+    Service(settings, 'p01').plan()
+    app = build_application(settings)
+    pressed = []
+
+    async def scenario():
+        async with app:
+            await seed(settings, workspace, 'p01', app.bot, tmp_path / 'history')
+            seen = set()
+            for _ in range(5):
+                fresh = [(message_id, item['callback_data']) for message_id, message in list(api.messages.items())
+                         for row in message.get('reply_markup', {}).get('inline_keyboard', ())
+                         for item in row if item.get('callback_data')]
+                fresh = [pair for pair in fresh if pair not in seen]
+                if not fresh:
+                    break
+                for message_id, data in fresh:
+                    seen.add((message_id, data))
+                    message = api.messages.get(message_id)
+                    current = {item.get('callback_data') for row in (message or {}).get('reply_markup', {})
+                               .get('inline_keyboard', ()) for item in row}
+                    if data not in current or len(pressed) >= 400:
+                        continue
+                    payload = {'update_id': len(api.calls), 'callback_query': {
+                        'id': str(len(api.calls)), 'from': LEADER, 'chat_instance': 'group',
+                        'message': message, 'data': data}}
+                    await app.process_update(Update.de_json(payload, app.bot))
+                    pressed.append(data)
+
+    with caplog.at_level(logging.ERROR):
+        run_async(scenario())
+    kinds = sorted({':'.join(data.split(':')[:2]) for data in pressed})
+    broken = [m['text'][:120] for m in api.messages.values() if 'Действие прервалось' in (m.get('text') or '')]
+    errors = [r.getMessage()[:200] for r in caplog.records if r.levelno >= logging.ERROR]
+    print('нажато', len(pressed), kinds)
+    assert not broken, broken
+    assert not errors, errors
+    assert len(kinds) >= 8, kinds

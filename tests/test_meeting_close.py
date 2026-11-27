@@ -47,9 +47,12 @@ def test_recording_closes_after_short_answer_and_protocol_overtakes_mail(config,
     events = []
 
     def protocol(transcript, **_):
-        assert [row['text'] for row in transcript['segments']][-2:] == [question, events[0]]
-        assert events[1] == 'capture stopped'
-        assert set(events[2:]) == {'recognizer finished', 'left room'}
+        texts = [row['text'] for row in transcript['segments']]
+        assert texts.index(question) < texts.index(events[0])
+        # После «всё подтверждаете» агент остаётся; уходит, когда отпустят (Максим, 27.11).
+        assert events[1] == 'Хорошо, до связи.'
+        assert events[2] == 'capture stopped'
+        assert set(events[3:]) == {'recognizer finished', 'left room'}
         return {'summary': 'Сверили план.', 'agreements': [], 'open_questions': [], 'risks': [], 'followups': [],
                 'tasks': [{'text': 'Сверить прогноз', 'owner': 'Ольга Смирнова', 'due': None, 'sources': [1]}]}
 
@@ -85,6 +88,8 @@ def test_recording_closes_after_short_answer_and_protocol_overtakes_mail(config,
         async def speak(_page, clip):
             assert not stop.event.is_set()
             events.append(clip.decode())
+            if len(events) == 1:
+                turn.final(Segment(0, 0.2, 0.25, 'Можешь отключаться.'))
 
         class Recognizer:
             error = None

@@ -209,7 +209,7 @@ def test_protocol_in_meetings_topic_and_quote_in_assistant(stand, wav, recognize
         pass
 
     monkeypatch.setattr('assistant.bot.send_draft', send_draft)
-    for function in ('send_plan', 'send_pending_mail', 'send_task_notices'):
+    for function in ('send_plan', 'send_pending_mail', 'send_task_notices', 'send_hours'):
         monkeypatch.setattr(f'assistant.bot.{function}', noop)
     workspace = Workspace(-100, {topic.value: index for index, topic in enumerate(Topic, 1)})
     asyncio.run(tick_chat(None, settings, 123, 'p01', workspace=workspace))

@@ -97,7 +97,10 @@ def test_rehearsal_routes_real_update_shapes_and_scopes_cleanup(tmp_path, monkey
             result['reply_markup'] = markup if 'inline_keyboard' in markup else None
             messages[(chat, identifier)] = result
         elif action == 'deleteMessage':
-            messages.pop((int(data['chat_id']), data['message_id']))
+            if messages.pop((int(data['chat_id']), data['message_id']), None) is None:
+                # Как настоящий Telegram: повторное удаление — 400 «message to delete not found».
+                return 400, json.dumps({'ok': False, 'error_code': 400,
+                                        'description': 'Bad Request: message to delete not found'}).encode()
         elif action not in ('pinChatMessage',):
             pytest.fail(f'Unexpected Bot API call {action}')
         return 200, json.dumps({'ok': True, 'result': result}).encode()
@@ -133,7 +136,8 @@ def test_rehearsal_routes_real_update_shapes_and_scopes_cleanup(tmp_path, monkey
             assert not list((service.directory / 'calendar').glob('*.ics'))
             assert {path.name: path.read_bytes() for path in outbox.iterdir()} == baseline_mail
             state = driver.flow.state()
-            assert state.summary == board
+            # Сброс почты ставит свежее табло внизу темы, старое убирает.
+            assert (GROUP, state.summary) in messages and (state.summary == board or (GROUP, board) not in messages)
             assert '80 непрочитанных' in messages[(GROUP, state.summary)]['text']
             assert state.queue is None
             assert not flow.pending()

@@ -101,6 +101,23 @@ def rewrite_response(mail: Email, response: MailResponse, note: str, providers: 
         raise ProviderError(REWRITE_FAILED) from exc
 
 
+def _delivered_at(mail_id: str):
+    """Когда письмо набора реально пришло в ящик руководителя (время в Message-ID засева), иначе None.
+
+    В наборе заказчика даты декабрьские; в ящик письма засеваются сегодня, и карточка показывает их настоящее время.
+    """
+    from datetime import UTC, datetime
+    from .delivery import SEED_MAIL
+    try:
+        entry = json.loads(SEED_MAIL.read_text(encoding='utf-8')).get(mail_id) or {}
+        stamp = re.match(r'<(\d{10})(\d*)\.', entry.get('message_id', ''))
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not stamp:
+        return None
+    return datetime.fromtimestamp(int(stamp.group(1)) + float(f'0.{stamp.group(2) or 0}'), UTC)
+
+
 def sender(mail: Email, organization: Organization) -> Person | None:
     identifier, _, domain = mail.from_email.casefold().partition('@')
     return (organization.resolve(identifier) if domain == 'company.example' else None) or next(
@@ -196,7 +213,7 @@ def render_mail_card(card: MailCard, organization: Organization, timezone: tzinf
             rows.append([button('Весь итоговый текст', 'fullreply')])
         return '\n'.join(lines), InlineKeyboardMarkup(rows) if rows else None
 
-    received = mail.received
+    received = _delivered_at(mail.id) or mail.received
     if received.tzinfo is not None:
         received = received.astimezone(timezone)
     position = f' · {esc(compact_text(author.position, 85))}' if author and author.position else ''

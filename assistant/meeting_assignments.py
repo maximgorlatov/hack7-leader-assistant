@@ -33,6 +33,33 @@ _WEEKDAYS = ('пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс')
 _SHORT = {'дмитрий': 'Дима', 'сергей': 'Серёжа', 'павел': 'Павел'}
 
 
+def _without_people(text: str, organization: Organization, owner: str) -> str:
+    """Убрать из текста поручения упоминания других людей («с ИТ-директором Павлом Егоровым» → «с ИТ-директором»).
+
+    Разбор поручений принимает каждое имя за исполнителя и спотыкается о второе имя в одной задаче.
+    """
+    owner_key = owner.casefold().replace('ё', 'е')
+    words = text.split()
+    drop: set[int] = set()
+    for person in organization.people:
+        if person.name.casefold().replace('ё', 'е') == owner_key:
+            continue
+        first, _, last = person.name.casefold().replace('ё', 'е').partition(' ')
+        if len(last) < 5:
+            continue
+        for index, word in enumerate(words):
+            plain = word.casefold().replace('ё', 'е').strip('.,;:()«»"')
+            if plain.startswith(last[:5]):
+                drop.add(index)
+                before = words[index - 1].casefold().replace('ё', 'е') if index else ''
+                if index and first[:3] and before.startswith(first[:3]):
+                    drop.add(index - 1)
+    if not drop:
+        return text
+    result = ' '.join(word for index, word in enumerate(words) if index not in drop)
+    return re.sub(r'\s+([.,;])', r'\1', result).strip()
+
+
 def personal_protocol(body: str, leader: str) -> str:
     first = leader.split()[0]
     lines = body.strip().splitlines()
@@ -282,7 +309,13 @@ class MeetingAssignments:
         tail = ' Встречаемся в понедельник в одиннадцать утра.'
         clean = []
         for order in orders:
-            for variant in (order, order.split(',')[0].rstrip('.') + '.'):
+            owner_part, _, task_part = order.partition(' — ')
+            stripped = f'{owner_part} — {_without_people(task_part, organization, owner_part)}'
+            # «…и согласовать с ИТ-директором» разбор читает как ещё одного человека: хвост согласования отрезаем.
+            core = re.split(r'\s+и\s+(?:согласовать|обсудить|сверить|уточнить)\s+с\b', stripped)[0].rstrip('.') + '.'
+            variants = dict.fromkeys((order, stripped, core, order.split(',')[0].rstrip('.') + '.',
+                                      stripped.split(',')[0].rstrip('.') + '.'))
+            for variant in variants:
                 try:
                     parse(' '.join(clean + [variant]) + tail, organization, self.service.profile.id, now)
                 except (Clarify, ValueError):

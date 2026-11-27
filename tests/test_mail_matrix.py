@@ -134,15 +134,17 @@ def test_telegram_board_and_queue_are_reused_across_demo_resets(config, monkeypa
             await fake.press(app, question, 'l:class:')
             assert 'Вопросов ко мне 17' in fake.messages[summary_id]['text']
 
+            # Сброс демо убирает старое табло и очередь и ставит свежее табло внизу темы.
             for _ in range(2):
                 await fake.say(app, 3, '/reset_mail_demo')
-                assert fake.find('80 непрочитанных', 3)['message_id'] == summary_id
-                assert 'Вопросов ко мне 21' in fake.messages[summary_id]['text']
-                await fake.press(app, fake.messages[summary_id], 'l:open:0:')
+                board = fake.find('80 непрочитанных', 3, button='l:open:0:')
+                assert board['message_id'] not in (summary_id, queue_id)
+                assert len(fake.thread_messages(3)) == 1
+                summary_id = board['message_id']
+                await fake.press(app, board, 'l:open:0:')
                 current = fake.find('Важное · не срочное', 3, button='m:edit:')
-                assert current['message_id'] == queue_id
-                await fake.press(app, first, 'm:approve:')
-                assert fake.messages[queue_id] == current
+                assert current['message_id'] != queue_id
+                queue_id = current['message_id']
             assert len(fake.thread_messages(3)) == 2
 
     run_async(scenario())
