@@ -130,7 +130,7 @@ def test_pitch_offline_demo_through_telegram(config, monkeypatch):
             assert service.drafts()[0].status == 'draft'
             await fake.say(app, 6, '/hours')
             hours = fake.find('Экономия времени', 6)
-            assert 'медиана 12 с' in hours['text'] and 'Запомнено правок · 1' in hours['text']
+            assert 'медиана 12 с' in hours['text'] and 'Сохранено правок · 1' in hours['text']
             assert '50% (1/2)' in hours['text']
             now = block.start - timedelta(minutes=10)
             await tick()
@@ -140,7 +140,8 @@ def test_pitch_offline_demo_through_telegram(config, monkeypatch):
             await tick()
             await tick()
             assert len(fake.thread_messages(6)) == before + 1
-            assert 'План' in fake.find('Стоимость модели', 6)['text']
+            weekly = fake.find('Стоимость модели', 6)['text']
+            assert 'План' in weekly and 'Письма без вашего участия · 50% (1/2)' in weekly
         finally:
             await app.shutdown()
 

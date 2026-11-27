@@ -116,6 +116,13 @@ class Corrections:
     def remember_mail(self, profile_id: str, email: Email, rule: str) -> None:
         self.remember(profile_id, 'mail', _fingerprint(email), [rule])
 
+    def has_matrix_review(self, profile_id: str, email: Email) -> bool:
+        return self._db.execute(
+            "SELECT 1 FROM correction_log WHERE profile_id=? AND kind='mail' AND source=? "
+            "AND json_extract(rules_json, '$[0]') LIKE 'Квадрант почты:%' LIMIT 1",
+            (profile_id, _fingerprint(email)),
+        ).fetchone() is not None
+
     def protocol_rules(self, profile_id: str) -> list[tuple[str, str, str]]:
         rules = {}
         for (payload,) in self._db.execute(

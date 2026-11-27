@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from .bot import metrics_text
 from .demo_data import CUSTOMER_DEMO_DAY, DemoData
+from .metrics import ru_number
 from .profile_store import atomic_write
 from .protocols import parse_protocol
 from .service import Service
@@ -21,13 +22,16 @@ NEW = 'план работ'
 
 
 class DemoClock:
-    def __init__(self, instant: datetime) -> None:
+    def __init__(self, instant: datetime, *, fixed: bool = False) -> None:
+        self.fixed = fixed
         self.advance(instant)
 
     def advance(self, instant: datetime) -> None:
         self.instant, self.anchor = instant, monotonic()
 
     def __call__(self) -> datetime:
+        if self.fixed:
+            return self.instant
         return self.instant + timedelta(seconds=monotonic() - self.anchor)
 
 
@@ -47,6 +51,7 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False,
     def show(text: str) -> None:
         print(text, flush=True)
 
+    settings = settings.active()
     initial = Service(settings, settings.dataset_profile)
     zone = initial.profile.timezone
     today = replay_day or initial.today()
@@ -54,8 +59,11 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False,
     def stage(hour: int, minute: int = 0, day=today) -> datetime:
         return datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone)
 
-    clock = DemoClock(stage(8, 30))
-    service = Service(settings, initial.profile.id, clock=clock)
+    fixed = replay_day is not None
+    if fixed:
+        atomic_write(settings.state / 'replay-day', replay_day.isoformat().encode('ascii'))
+    clock = DemoClock(stage(8, 30), fixed=fixed)
+    service = Service(settings, initial.profile.id, clock=clock, demo_day=replay_day)
     profile = service.profile
     title, excerpt = demo_summary(service.dataset)
     recurring = 'Сверить прогноз продаж SMB'
@@ -85,6 +93,8 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False,
     ended = clock()
     show(f'11:00  Встреча завершена · {title}')
     sleep(pause)
+    if fixed:
+        clock.advance(ended + timedelta(seconds=pause))
     tomorrow = today + timedelta(days=1)
     first = 'Подготовить сводку по требованиям'
     protocol = (f'{title}\n\n## Обсудили\n{excerpt}\n\n## Поручения\n'
@@ -92,7 +102,8 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False,
                 f'- [ ] Анна Волкова: {first}; срок: {today}\n\n'
                 f'Встреча: {tomorrow}T11:00 | {tomorrow}T11:30 | Сверка архитектуры')
     recipients = ('p04@company.example', 'p07@company.example')
-    draft = service.stage_protocol('demo-architecture', protocol, ended, recipients)
+    draft = service.stage_protocol('demo-architecture', protocol, ended, recipients,
+                                   scenario_pause=pause if fixed else None)
     show(f'       Черновик #{draft.id} готов · {service.metrics()["protocol_seconds"]:g} с после завершения.')
     if manual:
         show(f'       Telegram: «Править», отправьте «{OLD} => {NEW}», затем «Утвердить». Ожидание до 75 с.')
@@ -106,6 +117,8 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False,
         draft, rule = service.edit_protocol(draft.id, draft.revision, f'{OLD} => {NEW}')
         show(f'       Правка руководителя в сценарии · {rule}')
         sleep(pause)
+        if fixed:
+            clock.advance(stage(11, 5))
         approved = service.approve_protocol(draft.id, draft.revision, deliver_calendar=replay_day is None)
         show(f'11:05  {approved}')
 
@@ -120,7 +133,10 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False,
     clock.advance(stage(17))
     ended = clock()
     sleep(pause)
-    next_draft = service.stage_protocol('demo-followup', f'Сверка формулировок\n{excerpt}', ended, recipients)
+    if fixed:
+        clock.advance(ended + timedelta(seconds=pause))
+    next_draft = service.stage_protocol('demo-followup', f'Сверка формулировок\n{excerpt}', ended, recipients,
+                                        scenario_pause=pause if fixed else None)
     if NEW in next_draft.body:
         show(f'17:00  Следующий черновик уже использует «{NEW}».')
     if not manual:
@@ -134,7 +150,7 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False,
         show(metrics_text(metrics, legacy=True))
     else:
         metrics = service.metrics(today)
-        hours = f'{metrics["hours"]:g}'.replace('.', ',')
+        hours = ru_number(metrics['hours'])
         show(f'\nСрез недели заказчика · {metrics["mail_autonomous"]} из {metrics["mail_total"]} писем '
              f'без руководителя · {hours} ч')
     return metrics

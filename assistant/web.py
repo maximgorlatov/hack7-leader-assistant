@@ -17,6 +17,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import FormData
 
+from .metrics import ru_number
 from .morning import _quantity
 from .profile import DEFAULT_ROUTES, TimeAssumptions, WEEKDAYS
 from .profile_store import Profiles
@@ -41,7 +42,7 @@ TEMPLATES = Environment(
     autoescape=select_autoescape(['html']),
 )
 TEMPLATES.filters['quantity'] = _quantity
-TEMPLATES.filters['ru_number'] = lambda value: f'{value:g}'.replace('.', ',')
+TEMPLATES.filters['ru_number'] = ru_number
 
 
 def weekly_projection(workbook: Path) -> tuple[str, str] | None:
@@ -65,7 +66,7 @@ def weekly_projection(workbook: Path) -> tuple[str, str] | None:
             cells = ElementTree.fromstring(archive.read(path))
             low, high = (float(cells.findtext(f'.//{{{spreadsheet}}}c[@r="{cell}"]/{{{spreadsheet}}}v') or '')
                          for cell in ('B26', 'C26'))
-            return f'{low:.2f}'.replace('.', ','), f'{high:.2f}'.replace('.', ',')
+            return ru_number(low, '.2f'), ru_number(high, '.2f')
     except (OSError, BadZipFile, KeyError, ValueError, ElementTree.ParseError):
         return None
 
@@ -123,6 +124,7 @@ def apply_form(data: dict, form: FormData, *, create: bool) -> dict:
 
 def create_app(settings: Settings | None = None, *, lifespan=None, replay_day: date | None = None) -> FastAPI:
     settings = (settings or Settings.load()).active()
+    replay_day = replay_day or settings.replay_day()
     config = settings.env()
     token = config.get('WEB_TOKEN') or ''
     if not token:
@@ -163,8 +165,14 @@ def create_app(settings: Settings | None = None, *, lifespan=None, replay_day: d
             raise HTTPException(404, 'Профиль не найден')
         customer_day = replay_day if selected == settings.dataset_profile else None
         service = Service(settings, selected, demo_day=customer_day)
+        # Read the counts after the feed so they include every import shown there.
+        events = service.events()
+        metrics = service.metrics()
+        empty_profile = (selected != settings.dataset_profile and not any(service.dataset.glob('*'))
+                         and not events and not metrics['open_before'] and not metrics['mail_total']
+                         and not metrics['protocols'] and not metrics['tasks']['tasks'])
         return dict(profiles=all_profiles, profile=service.profile,
-                    metrics=service.metrics(customer_day), events=service.events(),
+                    metrics=metrics, events=events, empty_profile=empty_profile,
                     customer_week=customer_day is not None, projection=projection if customer_day else None)
 
     def signed_in() -> RedirectResponse:

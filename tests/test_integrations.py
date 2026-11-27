@@ -18,8 +18,8 @@ import pytest
 from telegram.constants import ParseMode
 
 from assistant import service as runtime
-from assistant.bot import TelegramUI, _scope, build_application, send_plan, tick_chat
-from assistant.demo import CUSTOMER_DEMO_DAY, run_day
+from assistant.bot import TelegramUI, _scope, build_application, send_hours, send_plan, tick_chat
+from assistant.demo import CUSTOMER_DEMO_DAY, new_run, run_day
 from assistant.autonomy import DecisionKey, MailDecision
 from assistant.mail_cards import MailCard, MailResponse
 from assistant.models import Action, Email, Organization
@@ -116,8 +116,9 @@ def test_protocol_approval_learning_metrics_and_retry(settings, monkeypatch):
     service.morning_sent(MORNING.date(), mark=True)
     metrics = service.metrics()
     assert metrics['protocol_seconds'] == 19 and metrics['protocols'] == 2
-    assert metrics['minutes_counts']['plan'] == 1 and metrics['minutes_counts']['reminder'] > 0
+    assert metrics['minutes_counts']['plan'] == 1 and metrics['reminders'] > 0
     assert metrics['hours'] == .67
+    assert metrics['minutes_by_kind'] == {'mail': 0, 'protocol': 30, 'plan': 10, 'meeting': 0}
     assert metrics['tasks']['closed_first'] == 1 and metrics['corrections'] == 1
     assert 'assignments_dispatched' in {event['kind'] for event in service.events()}
 
@@ -176,6 +177,7 @@ def test_mail_decisions_and_learning(settings):
     assert all(email.id not in ('1', '2', '3', '4', '5') for email, _ in plan.approvals)
     metrics = service.metrics()
     assert metrics['mail_total'] == 22 and metrics['mail_pending'] == 10
+    assert metrics['mail_decided'] == 4 and metrics['mail_autonomous'] == 8
     assert metrics['corrections'] == 2
     assert set(outlook(service)) >= {'mail_decision', 'mail_delegated'}
 
@@ -291,6 +293,13 @@ def test_telegram_commands_format_protocol_metrics_profile_and_start(settings):
         metrics = await send('/metrics')
         assert '📊 <b>Неделя с 7 декабря</b>' in metrics[0].args[1]
         assert 'От встречи до черновика · 3 с' in metrics[0].args[1]
+        service.profile = replace(service.profile, time_assumptions=replace(
+            service.profile.time_assumptions, delegated_meetings_per_week=2,
+        ))
+        hours = await send('/hours')
+        assert 'Экономия времени (оценка) · 1,25 ч' in hours[0].args[1]
+        assert 'Делегированные встречи · 2 × 30 мин = 1,00 ч' in hours[0].args[1]
+        assert 'Напоминания · 0' in hours[0].args[1]
         profile = await send('/profile')
         assert '👤 <b>Ваш профиль</b>' in profile[0].args[1]
         assert 'Иван &lt;Петров&gt;' in profile[0].args[1] and 'Сверить A &amp; B' in profile[0].args[1]
@@ -447,21 +456,46 @@ def test_customer_week_matches_web_dashboard(settings, monkeypatch):
         pytest.fail('Срез заказчика должен создавать только локальные события календаря')
 
     monkeypatch.setattr('assistant.demo_dayplan.send_invites', unexpected_calendar_delivery)
+    monkeypatch.setattr('assistant.demo.sleep', lambda _: None)
     demo = replace(settings, demo=True, managed_mail=True, confirm_expenses=True, mail_matrix=True)
-    metrics = run_day(demo, pause=0, replay_day=CUSTOMER_DEMO_DAY)
+    metrics = run_day(new_run(demo), replay_day=CUSTOMER_DEMO_DAY)
+    # Настройки живого почтового дубля не должны менять фиксированный стенд.
+    with demo.env_file.open('a', encoding='utf-8') as env:
+        env.write('ASSISTANT_SEED_TO=seed@example.org\n')
+    Path('.runtime').mkdir()
+    Path('.runtime/seed_mail.json').write_text('["m001", "m003"]', encoding='utf-8')
+    Path('.runtime/seed_quadrants.json').write_text('{"m001": 2, "m003": 4}', encoding='utf-8')
+    assert run_day(new_run(demo), replay_day=CUSTOMER_DEMO_DAY) == metrics
+
     assert metrics['week_start'] == date(2026, 11, 23) and metrics['through'] == CUSTOMER_DEMO_DAY
-    assert (metrics['mail_total'], metrics['mail_autonomous'], metrics['protocols']) == (32, 13, 2)
-    assert metrics['minutes_counts']['plan'] == 0 and metrics['hours'] == .93
-    app = create_app(demo, replay_day=CUSTOMER_DEMO_DAY)
+    assert (metrics['mail_total'], metrics['mail_autonomous'], metrics['mail_pending'], metrics['mail_decided']) == (32, 6, 26, 0)
+    assert metrics['minutes_counts'] == {'mail': 6, 'protocol': 2, 'plan': 0, 'meeting': 0}
+    assert metrics['hours'] == .7 and metrics['reminders'] == 1 and metrics['protocol_seconds'] == 4
+    service = Service(demo, 'p01', clock=lambda: MORNING)
+    assert service.metrics() == metrics
+    with service.database() as db:
+        assert db.execute('SELECT count(*) FROM mail_items').fetchone()[0] == 80
+    app = create_app(demo)
 
     async def scenario():
+        bot = AsyncMock()
+        await send_hours(bot, 123, service)
+        text = bot.send_message.await_args.args[1]
+        for expected in ('0,7 ч', '18,8% (6/32)', 'Делегированные встречи · 0 × 30 мин', 'Напоминания · 1'):
+            assert expected in text
+
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://stand') as client:
             await client.post('/login', data={'token': 'demo-secret'})
             page = await client.get('/dashboard?profile=p01')
             assert page.status_code == 200
-            for text in ('23–27.11 (32 письма, 2 встречи)', '0,93 ч', '40,6%', '13 из 32',
-                         '13 писем × 2 мин', '2 протокола × 15 мин', '0 планов × 10 мин',
-                         '10,47–17,60 ч, calculation.xlsx'):
-                assert text in page.text
+            for expected in ('23–27.11 (32 письма, 2 черновика протокола)', '0,7 ч', '18,8%', '6 из 32',
+                             '6 писем × 2 мин', '2 черновика протокола × 15 мин', '0 доставленных планов × 10 мин',
+                             '32 письма обработано · 26 ждут решения', '12 задач открыто · 4 требуют внимания',
+                             'Сохранено правок', 'Напоминания', '4 с (пауза сценария)', 'Письма разобраны · 15',
+                             'В демо протоколы в Telegram не публикуются, замер — на живой встрече.'):
+                assert expected in page.text
+            assert 'Письма разобраны · 63' not in page.text
+            second = await client.get('/dashboard?profile=elena_savelieva')
+            assert 'Профиль подключён, данные ещё не загружены' in second.text
 
     run_async(scenario())

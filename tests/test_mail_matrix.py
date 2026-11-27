@@ -65,6 +65,11 @@ def test_questions_learn_from_a_dataset_letter_and_cannot_override_approval(conf
         assert marks.quadrant == Quadrant.ROUTINE and not marks.question
         assert db.execute("SELECT resolution FROM mail_items WHERE source_id='m006'").fetchone()[0] == 'matrix_routine'
         assert db.execute("SELECT count(*) FROM artifacts WHERE kind='mail_delegated'").fetchone()[0] == 1
+    metrics = service.metrics()
+    assert (metrics['mail_total'], metrics['mail_autonomous'], metrics['mail_pending'], metrics['mail_decided']) == (3, 0, 1, 2)
+    with service.database() as db, db:
+        db.execute('DROP TABLE mail_leader_reviews')  # Состояние до появления отметок о ручном разборе.
+    assert service.metrics() == metrics
 
     view = flow.view('open', lane=QUESTIONS)
     item, email, _ = view.question

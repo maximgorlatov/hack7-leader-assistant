@@ -35,7 +35,7 @@ from .mail_groups import copies_label, mail_key
 from .mail_matrix import MatrixMark, Quadrant, classify_matrix, similarity_key
 from .meeting_assignments import ABSENT_SOURCE, FOLLOWUP_PREFIX, MeetingAssignments, personal_protocol
 from .memory import Memory, Source, protocol_sources
-from .metrics import closure_stats
+from .metrics import closure_stats, ru_number
 from .model_usage import report as model_usage_report, track
 from .models import Action, Email, Organization, Person, Proposal, category_key, normalize, read_inbox
 from .morning import Event, MorningPlan, build_plan, day_label, parse_calendar
@@ -224,7 +224,7 @@ class Service:
         self.db_path = self.directory / 'assistant.sqlite3'
         self.clock = clock or _now
         self.provider = provider
-        self.demo_day = demo_day
+        self.demo_day = (demo_day or settings.replay_day()) if profile_id == settings.dataset_profile else None
 
     def today(self) -> date:
         return self.clock().astimezone(self.profile.timezone).date()
@@ -237,8 +237,25 @@ class Service:
         with closing(sqlite3.connect(self.db_path, timeout=15)) as db:
             db.row_factory = sqlite3.Row
             db.executescript(SCHEMA)
-            Corrections(db)
+            self._init_mail_leader_reviews(db, Corrections(db))
             yield db
+
+    def _init_mail_leader_reviews(self, db: sqlite3.Connection, corrections: Corrections) -> None:
+        exists = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mail_leader_reviews'"
+        if db.execute(exists).fetchone():
+            return
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute(exists).fetchone():
+                return
+            db.execute('CREATE TABLE mail_leader_reviews (item INTEGER PRIMARY KEY)')
+            signatures = {row[0] for row in db.execute('SELECT signature FROM mail_matrix_corrections')}
+            if signatures:
+                # Старые ручные уточнения сохранены в журнале. Правило для похожих писем само по себе их не помечает.
+                for group in self._mail_groups(db).values():
+                    if any(self._matrix_signature(email) in signatures and
+                           corrections.has_matrix_review(self.profile.id, email) for email in map(_email, group)):
+                        self._mark_mail_reviewed(db, group)
 
     def registry(self) -> Registry:
         return Registry(self.db_path, self.profile, HashEmbeddings())
@@ -572,7 +589,7 @@ class Service:
             if not subject.casefold().startswith('re:'):
                 subject = f'Re: {subject}'
             options.update(in_reply_to=email.message_id, references=email.references, draft=draft)
-        elif (self.settings.demo and self.profile.id == self.settings.dataset_profile
+        elif (self.settings.demo and self.demo_day is None and self.profile.id == self.settings.dataset_profile
               and self.settings.env().get('ASSISTANT_SEED_TO')):
             seed = seeded_reply(email.id)
             if seed:
@@ -937,7 +954,8 @@ class Service:
     def _seed_quadrants(self) -> dict[str, int]:
         # Демо с живым ящиком: квадрант засеянных писем задан сценарием ролика.
         path = Path('.runtime/seed_quadrants.json')
-        if not (self.settings.demo and self.settings.env().get('ASSISTANT_SEED_TO') and path.is_file()):
+        if not (self.settings.demo and self.demo_day is None
+                and self.settings.env().get('ASSISTANT_SEED_TO') and path.is_file()):
             return {}
         return {key: int(value) for key, value in json.loads(path.read_text(encoding='utf-8')).items()}
 
@@ -966,7 +984,8 @@ class Service:
         saved = {row['item']: row for row in db.execute('SELECT * FROM mail_matrix_items')}
         learned = dict(db.execute('SELECT signature, quadrant FROM mail_matrix_corrections'))
         demo = dict(db.execute('SELECT item, as_of FROM mail_matrix_demo'))
-        today = self.today()
+        today = self.demo_day or self.today()
+        forced_quadrants = self._seed_quadrants()
         for group in self._mail_groups(db).values():
             first = group[0]
             item = first['id']
@@ -991,7 +1010,7 @@ class Service:
                 policies.append(policy)
             policy = max(policies, key=_decision_priority)
             correction = learned.get(self._matrix_signature(email))
-            if forced := self._seed_quadrants().get(first['source_id']):
+            if forced := forced_quadrants.get(first['source_id']):
                 correction = forced
             received = max(mails, key=lambda mail: mail.received.replace(
                 tzinfo=mail.received.tzinfo or self.profile.timezone))
@@ -1036,6 +1055,7 @@ class Service:
                    'ON CONFLICT(signature) DO UPDATE SET quadrant=excluded.quadrant',
                    (self._matrix_signature(email), quadrant))
         Corrections(db).remember_mail(self.profile.id, email, f'Квадрант почты: {quadrant.value}')
+        self._mark_mail_reviewed(db, self._same_mail(db, email))
         self._event(db, 'correction', f'Уточнён квадрант · {email.subject}')
         self._apply_mail_matrix(db)
 
@@ -1043,16 +1063,15 @@ class Service:
         if not (self.settings.demo and self.settings.mail_matrix and self.profile.id == self.settings.dataset_profile):
             raise ValueError('Сброс доступен в демо-профиле с матрицей почты.')
         emails = read_inbox(self.dataset / 'inbox.csv')
-        seeded = Path('.runtime/seed_mail.json')
-        if self.settings.env().get('ASSISTANT_SEED_TO') and seeded.is_file():
+        ids = self._seed_ids()
+        if ids:
             # Демо с живым ящиком: табло показывает ровно те письма, что засеяны во входящие Ивана.
-            ids = set(json.loads(seeded.read_text(encoding='utf-8')))
             emails = [email for email in emails if email.id in ids] or emails
         if not emails:
             raise ValueError('В исходном наборе нет писем.')
         through = max(email.received.replace(tzinfo=email.received.tzinfo or self.profile.timezone) for email in emails)
         self.ingest(through, emails=emails, reset_matrix_demo=True)
-        if self._seed_ids():
+        if ids:
             # Новый дубль: ответы прошлых дублей не считаются, все засеянные письма снова ждут разбора.
             with self.database() as db:
                 items = [row[0] for row in db.execute('SELECT item FROM mail_matrix_demo')]
@@ -1066,7 +1085,8 @@ class Service:
 
     def _seed_ids(self) -> set[str]:
         seeded = Path('.runtime/seed_mail.json')
-        if not (self.settings.demo and self.settings.env().get('ASSISTANT_SEED_TO') and seeded.is_file()):
+        if not (self.settings.demo and self.demo_day is None
+                and self.settings.env().get('ASSISTANT_SEED_TO') and seeded.is_file()):
             return set()
         return set(json.loads(seeded.read_text(encoding='utf-8')))
 
@@ -1083,7 +1103,8 @@ class Service:
                     'resolution=NULL RETURNING id',
                     (email.id, received_day.isoformat(), _json(asdict(email)), _json(asdict(policy)), policy.action),
                 ).fetchone()[0]
-                for table in ('managed_mail_proposals', 'mail_card_responses', 'mail_queue_order', 'mail_matrix_items'):
+                for table in ('managed_mail_proposals', 'mail_card_responses', 'mail_queue_order', 'mail_matrix_items',
+                              'mail_leader_reviews'):
                     db.execute(f'DELETE FROM {table} WHERE item=?', (item,))
                 db.execute('DELETE FROM telegram_deliveries WHERE key=?', (f'mail:{item}',))
                 db.execute('DELETE FROM mail_matrix_corrections WHERE signature=?', (self._matrix_signature(email),))
@@ -1099,6 +1120,8 @@ class Service:
             raise ValueError('Резервирование карточек доступно только для выбранных писем демо.')
         cutoff = through or self.clock()
         inserted = 0
+        outside_demo_week = 0
+        demo_start = self.demo_day - timedelta(days=self.demo_day.weekday()) if self.demo_day else None
         with self.database() as db:
             if (emails is None and self.settings.demo and self.settings.mail_matrix
                     and db.execute('SELECT 1 FROM mail_matrix_demo LIMIT 1').fetchone()):
@@ -1139,6 +1162,7 @@ class Service:
                             db.execute('UPDATE mail_items SET received_day=?, payload=? WHERE id=?',
                                        (current.received.date().isoformat(), _json(asdict(current)), row['id']))
                 existing = self._mail_groups(db)
+                reviewed = {row[0] for row in db.execute('SELECT item FROM mail_leader_reviews')}
                 autonomy = self._autonomy(db) if pending else None
                 for group in existing.values():
                     finished = next((row for row in group if row['resolution']), None)
@@ -1181,6 +1205,7 @@ class Service:
                     if execution is not None and (chosen.source != 'mandatory' or execution[1] == 'approved_proposal'):
                         resolution = execution[1]
                     proposal_saved = bool(previous)
+                    leader_reviewed = any(row['id'] in reviewed for row in previous)
                     for new, received_day, original in group:
                         cursor = db.execute(
                             'INSERT OR IGNORE INTO mail_items '
@@ -1191,6 +1216,11 @@ class Service:
                         )
                         if cursor.rowcount:
                             inserted += 1
+                            # The fixed replay imports the full archive, while its event feed covers the customer week.
+                            if demo_start and not demo_start <= received_day <= self.demo_day:
+                                outside_demo_week += 1
+                            if leader_reviewed:
+                                db.execute('INSERT INTO mail_leader_reviews VALUES (?)', (cursor.lastrowid,))
                             if self.settings.mail_matrix:
                                 self._save_matrix_policy(db, cursor.lastrowid, original)
                             elif not previous and resolution is None:
@@ -1231,8 +1261,8 @@ class Service:
                     else:
                         db.execute('INSERT OR IGNORE INTO imap_cursors VALUES (?, ?, ?, ?)',
                                    (mailbox.key, checkpoint.validity, checkpoint.uid, checkpoint.since.isoformat()))
-                if inserted:
-                    self._event(db, 'mail_processed', f'Письма разобраны · {inserted}')
+                if in_week := inserted - outside_demo_week:
+                    self._event(db, 'mail_processed', f'Письма разобраны · {in_week}')
             materialize(db, self.directory)
         if self.settings.managed_mail and not reset_matrix_demo:
             self._process_managed_mail()
@@ -1594,6 +1624,10 @@ class Service:
         return self._mail_groups(db).get(mail_key(email), [])
 
     @staticmethod
+    def _mark_mail_reviewed(db: sqlite3.Connection, group: list[sqlite3.Row]) -> None:
+        db.executemany('INSERT OR IGNORE INTO mail_leader_reviews VALUES (?)', ((row['id'],) for row in group))
+
+    @staticmethod
     def _save_card_response(db: sqlite3.Connection, item: int, response: MailResponse) -> None:
         db.execute('INSERT INTO mail_card_responses VALUES (?, ?) '
                    'ON CONFLICT(item) DO UPDATE SET payload=excluded.payload', (item, _json(asdict(response))))
@@ -1886,18 +1920,20 @@ class Service:
                 else:
                     decision = triage.correct(email, proposal)
                 triage.corrections.remember_mail(self.profile.id, email, rule)
+                self._mark_mail_reviewed(db, group)
                 payload = _json(asdict(decision))
                 db.executemany('UPDATE mail_items SET decision=?, resolution=? WHERE id=?',
                                ((payload, 'corrected' if decision.action != Action.ASK else None, row['id'])
                                 for row in group))
                 self._queue_triage(db, f'corrected-mail:{item}', email, decision)
                 self._sync_mail_copies(db)
-                self._event(db, 'correction', f'Выучена правка · {email.subject}')
+                self._event(db, 'correction', f'Сохранена правка · {email.subject}')
             materialize(db, self.directory)
         return rule
 
     def stage_protocol(self, source: str, body: str, ended_at: datetime, recipients: tuple[str, ...], *,
-                       announced: bool = False, leader_absent: bool = False) -> Draft:
+                       announced: bool = False, leader_absent: bool = False,
+                       scenario_pause: float | None = None) -> Draft:
         if not source.strip():
             raise ValueError('Укажите идентификатор встречи.')
         if leader_absent:
@@ -1929,7 +1965,9 @@ class Service:
                  ended_at.astimezone(self.profile.timezone).date().isoformat(), _json(recipients), announced),
             )
             elapsed = (ready - ended).total_seconds()
-            self._event(db, 'protocol_ready', f'Черновик протокола готов за {elapsed:.1f} с')
+            detail = (f'Черновик протокола готов · {ru_number(scenario_pause)} с (пауза сценария)'
+                      if scenario_pause is not None else f'Черновик протокола готов за {ru_number(round(elapsed, 1))} с')
+            self._event(db, 'protocol_ready', detail)
             return Draft(cursor.lastrowid, body, 1, 'draft', source.startswith(ABSENT_SOURCE))
 
     def recording_draft(self, recording_id: str) -> Draft | None:
@@ -2092,7 +2130,7 @@ class Service:
             self._check_protocol(body)
             Corrections(db).remember(self.profile.id, 'protocol', str(item), rules)
             db.execute('UPDATE drafts SET body=?, revision=revision+1 WHERE id=?', (body, item))
-            self._event(db, 'correction', 'Выучена правка протокола')
+            self._event(db, 'correction', 'Сохранена правка протокола')
         messages = []
         for _, before, after in rules:
             messages.append(f'«{before}» → «{after}»' if after else f'удалять строку «{before}»')
@@ -2219,7 +2257,7 @@ class Service:
             return db.execute('SELECT 1 FROM morning_deliveries WHERE day=?', (today.isoformat(),)).fetchone() is not None
 
     def metrics(self, today: date | None = None, *, since: date | None = None) -> dict:
-        today = today or self.today()
+        today = today or self.demo_day or self.today()
         start = since or today - timedelta(days=today.weekday())
         with self.registry() as registry:
             tasks = closure_stats(registry.assignments(today))
@@ -2227,19 +2265,23 @@ class Service:
         attention = set(owned_open(snapshot, self.profile.name)) | set(overdue_by_date(snapshot, today))
         with self.database() as db:
             dates = (start.isoformat(), today.isoformat())
-            groups = {
-                key: group for key, group in self._mail_groups(db).items()
-                if any(dates[0] <= row['received_day'] <= dates[1] for row in group)
-            }
-            autonomous = sum(all(
-                row['resolution'] == 'autonomous' or
-                (row['resolution'] is None and _decision(row).action != Action.ASK)
-                for row in group
-            ) for group in groups.values())
             mail = db.execute(
-                "SELECT count(*) AS total, count(*) FILTER (WHERE first_action != ? OR resolution='autonomous') AS autonomous, "
-                'count(*) FILTER (WHERE resolution IS NULL AND json_extract(decision, "$.action")=?) AS pending '
-                'FROM mail_items WHERE received_day BETWEEN ? AND ?', (Action.ASK, Action.ASK, *dates),
+                """WITH state AS (
+                       SELECT CASE
+                           WHEN resolution IS NULL AND json_extract(decision, '$.action') = ? THEN 'pending'
+                           WHEN review.item IS NOT NULL THEN 'decided'
+                           WHEN resolution IS NULL OR resolution IN ('autonomous', 'matrix_routine', 'matrix_digest')
+                               THEN 'autonomous'
+                           ELSE 'decided'
+                       END AS status
+                       FROM mail_items LEFT JOIN mail_leader_reviews AS review ON review.item = mail_items.id
+                       WHERE received_day BETWEEN ? AND ?
+                   )
+                   SELECT count(*) AS total,
+                          count(*) FILTER (WHERE status = 'autonomous') AS autonomous,
+                          count(*) FILTER (WHERE status = 'pending') AS pending,
+                          count(*) FILTER (WHERE status = 'decided') AS decided
+                   FROM state""", (Action.ASK, *dates),
             ).fetchone()
             deliveries = [
                 (datetime.fromisoformat(row['delivered_at']) - datetime.fromisoformat(row['ended_at'])).total_seconds()
@@ -2265,27 +2307,24 @@ class Service:
                           for row in protocols)
             assumption = self.profile.time_assumptions
             minutes_by_kind = {
-                'mail': autonomous * assumption.minutes_per_email,
+                'mail': mail['autonomous'] * assumption.minutes_per_email,
                 'protocol': len(protocols) * assumption.minutes_per_protocol,
                 'plan': plans * assumption.minutes_per_plan,
-                'reminder': reminders * assumption.minutes_per_reminder,
+                'meeting': assumption.delegated_meetings_per_week * assumption.minutes_per_meeting,
             }
             minutes = sum(minutes_by_kind.values())
             return {
                 'week_start': start, 'through': today,
-                'hours': round((mail['autonomous'] * assumption.minutes_per_email
-                                + minutes_by_kind['protocol']
-                                + minutes_by_kind['plan']
-                                + assumption.delegated_meetings_per_week * assumption.minutes_per_meeting) / 60, 2),
-                'tracked_hours': round(minutes / 60, 2), 'minutes_by_kind': minutes_by_kind,
-                'minutes_counts': {'mail': autonomous, 'protocol': len(protocols), 'plan': plans, 'reminder': reminders},
+                'hours': round(minutes / 60, 2), 'minutes_by_kind': minutes_by_kind,
+                'minutes_counts': {'mail': mail['autonomous'], 'protocol': len(protocols), 'plan': plans,
+                                   'meeting': assumption.delegated_meetings_per_week},
+                'reminders': reminders,
                 'telegram_median': round(median(deliveries), 1) if deliveries else None,
                 'telegram_protocols': len(deliveries), 'costs': costs, 'model_calls': calls,
                 'model_unpriced': unpriced, 'input_tokens': incoming, 'output_tokens': outgoing, 'total_tokens': total_tokens,
                 'assumptions': assumption, 'mail_total': mail['total'], 'mail_autonomous': mail['autonomous'],
-                'mail_pending': mail['pending'], 'mail_percent': (round(100 * mail['autonomous'] / mail['total'], 1)
-                                                               if mail['total'] else None),
-                'unique_mail_total': len(groups), 'unique_mail_autonomous': autonomous,
+                'mail_pending': mail['pending'], 'mail_decided': mail['decided'],
+                'mail_percent': round(100 * mail['autonomous'] / mail['total'], 1) if mail['total'] else None,
                 'protocols': len(protocols), 'protocol_seconds': round(seconds / len(protocols), 1) if protocols else None,
                 'tasks': tasks, 'open_before': sum(task.active for task in snapshot), 'open_after': len(attention),
                 'corrections': Corrections(db).learned_count(self.profile.id),

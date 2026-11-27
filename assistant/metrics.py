@@ -20,6 +20,10 @@ from .triage import Decision, Triage
 
 
 
+def ru_number(value: float, spec: str = 'g') -> str:
+    return format(value, spec).replace('.', ',')
+
+
 def closure_stats(assignments: tuple[Assignment, ...]) -> dict:
     closed = [task for task in assignments if not task.active]
     first = sum(task.meeting_count == 1 for task in closed)

@@ -483,7 +483,7 @@ def weekly_sheet(w, customer):
         ("Рабочий час руководителя, ₽ (допущение YAML)", profile["employee_hour_rub"]),
         ("Рабочих дней в неделю (допущение)", 5),
         ("Доля писем, передаваемых модели (датасет)", "='Токены'!B16"),
-        (f"Доля писем без участия руководителя (база) — по неделе заказчика на стенде: {autonomous} из {mail}", "=C37/B37"),
+        (f"Доля писем без участия руководителя по итогам недели на стенде: {autonomous} из {mail}", "=C37/B37"),
         ("Ставка и нормативы взяты из profiles/ivan_petrov.yaml",),
         ("Минут на разбор письма", profile["minutes_per_email"]),
         ("Минут на протокол", profile["minutes_per_protocol"]),
@@ -514,7 +514,7 @@ def weekly_sheet(w, customer):
         ("Освобождается, неделя с аватаром, ч", None, None, "Допускаем делегирование выбранных встреч"),
         ("Стоимость освобождённого времени, ₽", None, None, "Часы × ставка"),
         (),
-        ("Факт на стенде", "Писем", "Без руководителя", "Период", "Протоколов", "Планов", "Часы"),
+        ("Факт на стенде", "Писем", "Без руководителя", "Период", "Черновиков протокола", "Планов доставлено", "Часы"),
         ("Неделя заказчика на стенде", mail, autonomous,
          f'{customer["week_start"]:%d}–{customer["through"]:%d.%m.%Y}', customer["protocols"],
          customer["plans"], "=" + hours_formula("C37", "E37", "F37", "$B$12")),
@@ -651,7 +651,7 @@ def customer_week(project, materials, template, output):
     interpreter = next((str(path) for path in candidates if path.is_file()), sys.executable)
     worker = """
 from contextlib import redirect_stdout
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from io import StringIO
 import json
 from pathlib import Path
@@ -662,9 +662,8 @@ from assistant.demo import CUSTOMER_DEMO_DAY, run_day
 from assistant.models import DATASET
 from assistant.settings import Settings
 
-settings = Settings(profiles=Path(sys.argv[2]), state=Path('state'), demo=True,
-                    dataset=Path(sys.argv[3]) if sys.argv[3] else DATASET,
-                    confirm_expenses=True, managed_mail=True, mail_matrix=True)
+settings = replace(Settings.load(demo=True), profiles=Path(sys.argv[2]), state=Path('state'),
+                   dataset=Path(sys.argv[3]) if sys.argv[3] else DATASET)
 with redirect_stdout(StringIO()):
     metrics = run_day(settings, pause=0, replay_day=CUSTOMER_DEMO_DAY)
 result = {key: metrics[key] for key in ('week_start', 'through', 'mail_total', 'mail_autonomous', 'protocols')}

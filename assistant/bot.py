@@ -40,6 +40,7 @@ from .mail_cards import (REWRITE_FAILED, MailCard, MailResponse, assignee_choice
 from .mail_flow import MailFlow, QueueView, SECTION, PAGE_SIZE, QUESTIONS, line_for, pages
 from .mail_groups import copies_label
 from .mail_matrix import LABELS, Quadrant
+from .metrics import ru_number
 from .model_usage import track
 from .meeting_assignments import MeetingAssignments
 from . import meeting_assignment_telegram
@@ -433,44 +434,48 @@ async def send_welcome(bot: Bot, chat: Target, *, examples: tuple[str, ...] = ()
 
 
 def metrics_text(metrics: dict, *, telegram: bool = False, legacy: bool = False) -> str:
-    total = metrics['mail_total' if legacy else 'unique_mail_total']
-    autonomous = metrics['mail_autonomous' if legacy else 'unique_mail_autonomous']
-    mail = f'{100 * autonomous / total:.1f}'.removesuffix('.0') + '%' if total else '—'
-    seconds = '—' if metrics['telegram_median'] is None else f'{metrics["telegram_median"]:g} с'
+    total = metrics['mail_total']
+    autonomous = metrics['mail_autonomous']
+    mail = f'{ru_number(metrics["mail_percent"])}%' if metrics['mail_percent'] is not None else '—'
+    seconds = '—' if metrics['telegram_median'] is None else f'{ru_number(metrics["telegram_median"])} с'
     tasks = metrics['tasks']
     first = f'{tasks["closed_first"]}/{tasks["closed"]}' if tasks['closed'] else '—'
     title = f'Неделя с {day_label(metrics["week_start"], full=True)}'
     if telegram:
         title = f'📊 <b>{title}</b>'
     rates = metrics['assumptions']
-    labels = (('mail', 'Письма', rates.minutes_per_email), ('protocol', 'Протоколы', rates.minutes_per_protocol),
-              ('plan', 'Утренние планы', rates.minutes_per_plan), ('reminder', 'Напоминания', rates.minutes_per_reminder))
-    rows = [title, '', f'⏱ Экономия времени (оценка) · {metrics["tracked_hours"]:g} ч']
+    labels = (('mail', 'Письма без вашего участия', rates.minutes_per_email),
+              ('protocol', 'Черновики протоколов', rates.minutes_per_protocol),
+              ('plan', 'Доставленные утренние планы', rates.minutes_per_plan),
+              ('meeting', 'Делегированные встречи', rates.minutes_per_meeting))
+    rows = [title, '', f'⏱ Экономия времени (оценка) · {ru_number(metrics["hours"])} ч']
     for key, label, rate in labels:
         rows.append(f'• {label} · {metrics["minutes_counts"][key]} × {rate} мин = '
-                    f'{metrics["minutes_by_kind"][key] / 60:.2f} ч')
-    rows.extend(('', f'✉️ Письма без вашего участия · {mail} ({autonomous}/{total})',
+                    f'{ru_number(metrics["minutes_by_kind"][key] / 60, ".2f")} ч')
+    rows.extend(('', f'🔔 Напоминания · {metrics["reminders"]}',
+                 f'✉️ Письма без вашего участия · {mail} ({autonomous}/{total})',
                  f'📝 Конец встречи → протокол в Telegram · медиана {seconds} ({metrics["telegram_protocols"]})',
-                 f'✅ Закрыто с первой встречи · {first}', f'✏️ Запомнено правок · {metrics["corrections"]}',
+                 f'✅ Закрыто с первой встречи · {first}', f'✏️ Сохранено правок · {metrics["corrections"]}',
                  '', f'Стоимость модели · {metrics["model_calls"]} вызовов, {metrics["total_tokens"]} известных токенов'))
     if legacy and metrics['protocol_seconds'] is not None:
-        rows.append(f'От встречи до черновика · {metrics["protocol_seconds"]:g} с')
+        rows.append(f'От встречи до черновика · {ru_number(metrics["protocol_seconds"])} с')
     for key, label in (('mail', 'Письмо'), ('protocol', 'Протокол'), ('plan', 'План'), ('meeting', 'Встреча')):
         cost = metrics['costs'].get(key)
         if cost and cost['average'] is not None:
-            amount = f'{cost["average"]:.4f} ₽ ({cost["priced"]}/{cost["items"]})'
+            amount = f'{ru_number(cost["average"], ".4f")} ₽ ({cost["priced"]}/{cost["items"]})'
         elif cost:
             amount = 'нет полного тарифа или разбивки токенов'
         else:
             amount = '0 ₽ за вызовы модели' if key == 'plan' else 'нет вызовов модели'
         manual = getattr(rates, f'minutes_per_{key}', 0)
         if rates.employee_hour_rub and manual:
-            amount += f' · вручную ≈ {manual * rates.employee_hour_rub / 60:.2f} ₽'
+            amount += f' · вручную ≈ {ru_number(manual * rates.employee_hour_rub / 60, ".2f")} ₽'
         rows.append(f'• {label} · {amount}')
     rate = rates.employee_hour_rub
     if rate:
-        rows.append(f'Ставка сотрудника · {rate:g} ₽/ч · оценка сэкономленного времени '
-                    f'{sum(metrics["minutes_by_kind"].values()) * rate / 60:.2f} ₽')
+        value = sum(metrics['minutes_by_kind'].values()) * rate / 60
+        rows.append(f'Ставка сотрудника · {ru_number(rate)} ₽/ч · оценка сэкономленного времени '
+                    f'{ru_number(value, ".2f")} ₽')
     if metrics['model_unpriced']:
         rows.append(f'Вызовов без полной цены · {metrics["model_unpriced"]}')
     return '\n'.join(rows)

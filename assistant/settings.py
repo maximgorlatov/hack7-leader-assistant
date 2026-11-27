@@ -4,6 +4,7 @@ import json
 import os
 import re
 from dataclasses import dataclass, replace
+from datetime import date
 from pathlib import Path
 
 from dotenv import dotenv_values
@@ -119,6 +120,14 @@ class Settings:
         if profile_id == self.dataset_profile:
             return self.dataset
         return self.state / 'data' / checked_id(profile_id)
+
+    def replay_day(self) -> date | None:
+        if self.demo:
+            try:
+                return date.fromisoformat((self.state / 'replay-day').read_text(encoding='ascii').strip())
+            except FileNotFoundError:
+                pass
+        return None
 
     def active(self) -> Settings:
         pointer = self.state / 'active-run'
