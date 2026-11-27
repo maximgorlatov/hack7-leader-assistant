@@ -26,13 +26,12 @@ from websockets.exceptions import WebSocketException
 from .embeddings import HashEmbeddings
 from .delivery import ADDRESS
 from .memory import Memory
-from .meeting_promises import ADDRESSED, WRAPUP, answer_meeting_request
+from .meeting_promises import ADDRESSED, CLOSING_REPLY, WRAPUP, answer_meeting_request, confirms_meeting_close
 from .meeting_dialog import Dialog
 from .meeting_protocol import AGENT, Meeting, finalize
 from .meeting_services import SAMPLE_RATE, Deepgram, Segment, Voice, wav_sink
 from .meeting_wrapup import compose_wrapup
 from .model_usage import track
-from .providers import make_provider
 from .profile import load_profile
 from .profile_store import atomic_write
 from .protocols import parse_protocol
@@ -252,8 +251,9 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
     wrapped = False
     recorded_lines = 0
 
+    config = service.settings.env()
     dialog = Dialog(meeting.title, args.leader, date.fromisoformat(meeting.day),
-                    list(getattr(args, 'dialog_agenda', [])), provider=getattr(args, 'dialog_provider', None))
+                    list(getattr(args, 'dialog_agenda', [])), settings=config)
     filler = getattr(args, 'filler_clip', None)
 
     def log_speech(speaker: str, text: str) -> None:
@@ -298,7 +298,9 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
         if WRAPUP.fullmatch(request):
             try:
                 day = date.fromisoformat(meeting.day)
-                summary = await asyncio.to_thread(compose_wrapup, meeting.title, day, tuple(stt.segments))
+                with track(service, 'meeting', folder.name):
+                    summary = await asyncio.to_thread(compose_wrapup, meeting.title, day, tuple(stt.segments),
+                                                      settings=config)
                 tasks = parse_protocol(summary.protocol, folder.name, meeting_day=day).mentions
                 lines = [f'Подвожу итог встречи. Поручений в черновике — {len(tasks)}.']
                 for task in tasks[:3]:
@@ -311,6 +313,11 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
         else:
             phrase = await asyncio.to_thread(answer_meeting_request, service, folder.name, request)
         await play(phrase, await asyncio.to_thread(Voice(args.piper_model).say, phrase))
+
+    async def confirm_close() -> None:
+        clip = await asyncio.to_thread(Voice(args.piper_model).say, CLOSING_REPLY)
+        await play(CLOSING_REPLY, clip)
+        stop.set()
 
     try:
         while not stop.event.is_set():
@@ -366,7 +373,10 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
                 turn.requests.clear()
                 command = request and (WRAPUP.fullmatch(request) or re.match(r'(напомни|какой срок|когда срок)', request, re.I))
                 turn.start_speaking()
-                if command and (not WRAPUP.fullmatch(request) or not wrapped):
+                if confirms_meeting_close(utterance):
+                    clips.clear()
+                    speech = asyncio.create_task(confirm_close())
+                elif command and (not WRAPUP.fullmatch(request) or not wrapped):
                     if WRAPUP.fullmatch(request):
                         wrapped = True
                         clips.clear()
@@ -501,12 +511,10 @@ async def browser_run(args) -> None:
         settings = Settings.load(demo=args.demo)
         service = Service(settings, load_profile(args.profile).id if args.profile else settings.dataset_profile)
         profile = service.profile
-        config = settings.env()
-        if config.get('MODEL_PROVIDER') in ('gigachat', 'compatible'):
-            args.dialog_provider = make_provider(config['MODEL_PROVIDER'], config)
         today = service.today()
         args.output = args.output or settings.meeting_output
-        meeting = Meeting(profile.id, args.title, today.isoformat(), tuple(dict.fromkeys(args.recipient)), args.demo)
+        meeting = Meeting(profile.id, args.title, today.isoformat(), tuple(dict.fromkeys(args.recipient)),
+                          args.demo, args.leader_absent)
         stt = Deepgram(on_final=turn.final, keyterms=args.keyterm,
                        api_key=settings.env().get('DEEPGRAM_API_KEY'))
         args.leader = args.leader or (LEADER_NAME if profile.name == 'Иван Петров' else 'руководителя')
@@ -564,6 +572,7 @@ def main() -> int:
     run = commands.add_parser('run', help='Войти, озвучить вопросы и подготовить протокол')
     add_browser_args(run, name=AVATAR_NAME)
     run.add_argument('--profile', type=Path, help='Файл профиля из настроенного каталога')
+    run.add_argument('--leader-absent', action='store_true', help='Агент участвует вместо руководителя')
     run.add_argument('--demo', action='store_true', help='Сохранять обещания и протокол в демо-состояние')
     run.add_argument('--recipient', action='append', default=[], help='Email участника для рассылки протокола')
     run.add_argument('--memory-db', type=Path, required=True)

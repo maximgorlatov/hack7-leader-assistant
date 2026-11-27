@@ -12,10 +12,19 @@ if TYPE_CHECKING:
 
 ADDRESSED = re.compile(r'\bагент[\s,!:—-]+(.+)', re.I)
 WRAPUP = re.compile(r'подведи (?:итог|итоги)(?: встречи)?[.!]?', re.I)
+CLOSING_CONFIRMATION = re.compile(
+    r'\bагент(?:\s+ивана(?:\s+петрова)?)?(?:\s*[,!:—-]\s*|\s+)все\s+подтверждаете[.?!]*$'
+)
+CLOSING_REPLY = ('Да, подтверждаю. Всё задокументировал, протокол и поручения '
+                 'передам Ивану на утверждение.')
 REMIND = re.compile(r'напомни (?:исполнителю )?(?:о задаче |про задачу )?(.+?)\s+(?:до|к)\s+(.+)', re.I)
 DEADLINE = re.compile(r'(?:какой срок (?:у|по)|когда срок у) (?:задачи|задаче) (.+)', re.I)
 MONTHS = ('января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа',
           'сентября', 'октября', 'ноября', 'декабря')
+
+
+def confirms_meeting_close(utterance: str) -> bool:
+    return CLOSING_CONFIRMATION.search(normalize(utterance)) is not None
 
 
 def _date(value: str, today: date) -> date | None:

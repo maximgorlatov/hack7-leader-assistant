@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ class Topic(StrEnum):
     DAY_PLAN = 'day_plan'
     TASKS = 'tasks'
     ASSISTANT = 'assistant'
+    TEAM = 'team'
 
 
 TOPIC_NAMES = {
@@ -29,6 +31,7 @@ TOPIC_NAMES = {
     Topic.DAY_PLAN: '🗓 План на день',
     Topic.TASKS: '✅ Поручения и контроль',
     Topic.ASSISTANT: '💬 Помощник',
+    Topic.TEAM: '👥 Команда',
 }
 
 
@@ -115,6 +118,11 @@ class Workspace:
     def destination(self, event: Event) -> Destination:
         return Destination(self.chat_id, self.thread_id(event))
 
+    @property
+    def team(self) -> Destination | None:
+        thread = self.threads.get(Topic.TEAM.value)
+        return Destination(self.chat_id, thread) if thread else None
+
     @classmethod
     def load(cls, path: Path) -> Workspace:
         data = json.loads(path.read_text(encoding='utf-8'))
@@ -123,6 +131,8 @@ class Workspace:
             label = name.split(' ', 1)[1]
             matches = [thread for title, thread in data['topics'].items()
                        if title == label or title.endswith(f' {label}')]
+            if not matches and topic == Topic.TEAM:
+                continue
             if len(matches) != 1 or type(matches[0]) is not int or matches[0] < 1:
                 raise ValueError(f'Укажите один ID для темы «{label}».')
             threads[topic.value] = matches[0]
@@ -130,6 +140,32 @@ class Workspace:
             raise ValueError('У тем Telegram должны быть разные ID.')
         chat_id = data['chat_id']
         return cls(chat_id, threads, plan_path=path.parent / '.runtime' / f'telegram-plan-{chat_id}.json')
+
+    async def ensure_team(self, client: ForumClient) -> None:
+        if self.plan_path is None:
+            raise ValueError('Укажите файл состояния Telegram-группы.')
+        path = self.plan_path.with_name(f'telegram-team-{self.chat_id}.json')
+        async with self._lock:
+            if self.team:
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.with_suffix('.lock').open('a') as lock:
+                while True:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        await asyncio.sleep(.05)
+                    else:
+                        break
+                if path.is_file():
+                    thread = json.loads(path.read_text(encoding='utf-8'))['thread']
+                    if type(thread) is not int or thread < 1 or thread in self.threads.values():
+                        raise ValueError('Некорректный ID темы «Команда» в состоянии Telegram.')
+                else:
+                    topic = await client.create_forum_topic(chat_id=self.chat_id, name=TOPIC_NAMES[Topic.TEAM])
+                    thread = topic.message_thread_id
+                    atomic_write(path, json.dumps({'thread': thread}).encode())
+            self.threads[Topic.TEAM.value] = thread
 
     async def publish_plan(self, client: ForumClient, path: Path, text: str, *,
                            markup: InlineKeyboardMarkup | None = None) -> int:
@@ -163,8 +199,10 @@ class Workspace:
             state = self if path is None else Workspace(self.chat_id, self.threads)
             if path is not None and path.is_file():
                 data = json.loads(path.read_text(encoding='utf-8'))
-                if data['chat_id'] == self.chat_id and data['threads'] == self.threads:
-                    state = Workspace(**data)
+                previous = {key: value for key, value in data['threads'].items() if key != Topic.TEAM.value}
+                current = {key: value for key, value in self.threads.items() if key != Topic.TEAM.value}
+                if data['chat_id'] == self.chat_id and previous == current:
+                    state = Workspace(**{**data, 'threads': self.threads})
             if (path is not None and state.plan_message_id is not None and state.plan_pinned
                     and (state.plan_text, state.plan_buttons) == (text, buttons)):
                 return state.plan_message_id

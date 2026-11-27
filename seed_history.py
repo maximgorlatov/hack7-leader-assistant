@@ -29,6 +29,7 @@ from assistant.chat import format_telegram_answer
 from assistant.delivery import ADDRESS
 from assistant.mail_flow import MailFlow, SECTION
 from assistant.mail_groups import mail_key
+from assistant.mail_matrix import Quadrant
 from assistant.models import Email
 from assistant.morning import WEEKDAYS, day_label, telegram_visible_text
 from assistant.profile_store import atomic_write
@@ -347,6 +348,14 @@ class Seed:
                               if email.received.date() == self.today and mail_key(email) in selected],
                        reserve_telegram=True,
                        demo_proposals={access.id: auto, dashboard.id: revised})
+        if service.settings.mail_matrix:
+            item, _ = mail_item(service, access)
+            with service.database() as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                mark = service._matrix_mark(db, item)
+                if mark and mark.question:
+                    # This demo rule hands off fact-gathering under leader review.
+                    service._correct_mail_matrix(db, item, Quadrant.STRATEGIC)
         train(service, access, auto)
         train(service, dashboard, before, edit_source=self.emails['m007'])
         report = service.execute_autonomous_mail(access, (auto,), announce=False)
@@ -451,7 +460,9 @@ async def seed(settings: Settings, workspace: Workspace, profile: str, bot, scra
         journal = Journal(prefix.with_suffix('.json'), _scope(service), today)
         if journal.data['completed']:
             return
-        history = replace(service.settings, state=scratch, dataset=service.dataset, dataset_profile=profile)
+        # Yesterday's approved actions are reconstructed in a separate ledger.
+        history = replace(service.settings, state=scratch, dataset=service.dataset,
+                          dataset_profile=profile, mail_matrix=False)
         link_profiles(service.settings.state, scratch)
         await Seed(service, history, workspace, bot, journal).run()
 

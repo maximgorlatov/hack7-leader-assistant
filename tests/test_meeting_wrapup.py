@@ -10,6 +10,7 @@ import pytest
 from assistant.meeting_services import Segment
 from assistant.meeting_wrapup import SilenceTrigger, Wrapup, announce_wrapup, compose_wrapup, extract_notes
 from assistant.models import DATASET
+from assistant.providers import ProviderError
 from assistant.service import Service
 from assistant.settings import Settings
 
@@ -37,14 +38,17 @@ def test_extractor_sends_structured_schema_and_checks_completion(monkeypatch):
     notes = {'contributions': [], 'tasks': []}
     answer = {'finishReason': 'STOP', 'content': {'parts': [{'text': json.dumps(notes)}]}}
     provider = Mock(return_value={'candidates': [answer]})
-    monkeypatch.setattr('assistant.meeting_wrapup.gemini_json', provider)
-    assert extract_notes(transcript) == notes
+    monkeypatch.setattr('assistant.meeting_model.claude_provider',
+                        lambda *args, **kwargs: Mock(respond_json=Mock(side_effect=ProviderError('Claude недоступен'))))
+    monkeypatch.setattr('assistant.meeting_model.gemini_json', provider)
+    settings = {'MEETING_MODEL_PROVIDER': 'gemini'}
+    assert extract_notes(transcript, settings=settings) == notes
     payload = provider.call_args.args[1]
     assert json.loads(payload['contents'][0]['parts'][0]['text']) == transcript
     assert payload['generationConfig']['responseJsonSchema']['required'] == ['contributions', 'tasks']
     answer['finishReason'] = 'MAX_TOKENS'
     with pytest.raises(RuntimeError, match='полный структурированный итог'):
-        extract_notes(transcript)
+        extract_notes(transcript, settings=settings)
 
 
 def test_announces_once_and_stages_before_playback(monkeypatch):

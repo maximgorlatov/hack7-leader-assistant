@@ -96,6 +96,7 @@ class Profile:
     telegram_chat: int | None = None
     calendar_protection: CalendarProtection = CalendarProtection()
     require_expense_confirmation: bool = False
+    mail_priorities: tuple[str, ...] = ()
 
 
 def _nonnegative_int(value: object, field: str, maximum: int) -> int:
@@ -201,6 +202,7 @@ def _markdown(text: str, path: Path) -> dict:
         'id': path.stem,
         'name': name,
         'goals': bullets(section('цели')),
+        'mail_priorities': bullets(section('куда направить')),
         'never_without_confirmation': bullets(section('никогда без подтверждения')),
         'allowed_without_confirmation': bullets(section('можно без подтверждения')),
         'channels': channels,
@@ -275,6 +277,7 @@ def profile_from_data(data: dict) -> Profile:
         id=_required(data, 'id'),
         name=_required(data, 'name'),
         goals=_strings(data.get('goals', []), 'goals'),
+        mail_priorities=_strings(data.get('mail_priorities', []), 'mail_priorities'),
         never_without_confirmation=_strings(data.get('never_without_confirmation', []), 'never_without_confirmation'),
         allowed_without_confirmation=_strings(data.get('allowed_without_confirmation', []), 'allowed_without_confirmation'),
         channels=_string_map(data.get('channels', {}), 'channels'),

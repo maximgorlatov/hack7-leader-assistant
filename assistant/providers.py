@@ -216,6 +216,9 @@ class ClaudeProvider:
     def respond(self, prompt: str, *, system_prompt: str | None = None) -> str:
         return self._run(prompt, system_prompt=system_prompt)
 
+    def respond_json(self, prompt: str, *, system_prompt: str, schema: dict) -> dict:
+        return json.loads(self._run(prompt, system_prompt=system_prompt, schema=schema))
+
     def _run(self, prompt: str, *, system_prompt: str | None = None, schema: dict | None = None) -> str:
         with model_call(self.name, self.model) as usage:
             return self._call_cli(prompt, system_prompt, schema, usage)
@@ -277,14 +280,15 @@ def chat_providers(settings: dict) -> tuple[ChatProvider, ...]:
         return (make_provider(selected, settings),)
     name = settings.get('CHAT_PROVIDER') or 'claude'
     if name == 'claude':
-        return _claude(settings), codex
+        return claude_provider(settings), codex
     if name == 'codex':
         return (codex,)
     raise ValueError(f'Неизвестный CHAT_PROVIDER {name!r}')
 
 
-def _claude(settings: dict) -> ClaudeProvider:
-    return ClaudeProvider(settings.get('CLAUDE_BIN') or CLAUDE_BIN, model=settings.get('CLAUDE_MODEL') or CLAUDE_MODEL)
+def claude_provider(settings: dict, *, timeout: int = 60) -> ClaudeProvider:
+    return ClaudeProvider(settings.get('CLAUDE_BIN') or CLAUDE_BIN,
+                          model=settings.get('CLAUDE_MODEL') or CLAUDE_MODEL, timeout=timeout)
 
 
 def parse_proposal(response: str, *, require_draft: bool = False) -> Proposal:
@@ -400,7 +404,7 @@ def make_provider(name: str, settings: dict | None = None) -> TriageProvider:
         return CodexProvider(settings.get('CODEX_LIB_PATH') or CODEX_LIB,
                              model=settings.get('MODEL_NAME') or None)
     if name == 'claude':
-        return _claude(settings)
+        return claude_provider(settings)
     if name == 'gigachat':
         return GigaChatProvider(settings.get('GIGACHAT_AUTH_KEY') or '',
                                model=settings.get('GIGACHAT_MODEL') or 'GigaChat',

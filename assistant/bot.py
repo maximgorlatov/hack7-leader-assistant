@@ -6,6 +6,7 @@ import os
 import hashlib
 import logging
 import re
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, replace
@@ -33,8 +34,12 @@ from .followup import FollowupNotice
 from .imap_mail import MailboxError
 from .mail_cards import (REWRITE_FAILED, MailCard, MailResponse, assignee_choices, assignee_token,
                          render_mail_card, rewrite_response)
-from .mail_flow import MailFlow, QueueView, SECTION, PAGE_SIZE, line_for, pages
+from .mail_flow import MailFlow, QueueView, SECTION, PAGE_SIZE, QUESTIONS, line_for, pages
+from .mail_groups import copies_label
+from .mail_matrix import LABELS, Quadrant
 from .model_usage import track
+from .meeting_assignments import MeetingAssignments
+from . import meeting_assignment_telegram
 from .models import Action, Email, category_key, normalize
 from .morning import (
     COMMITMENTS_TITLE, MorningPlan, compact_text, day_label, humanize_dates, render_plan_summary, render_telegram_html,
@@ -105,7 +110,8 @@ def _message_parts(text: str, html: bool) -> tuple[str, ...]:
 
 async def _send(bot: Bot, chat: Target, text: str, **kwargs):
     if isinstance(chat, Destination):
-        kwargs['message_thread_id'] = chat.thread_id
+        if chat.thread_id:
+            kwargs['message_thread_id'] = chat.thread_id
         chat = chat.chat_id
     markup = kwargs.pop('reply_markup', None)
     parts = _message_parts(text, kwargs.get('parse_mode') == ParseMode.HTML)
@@ -382,10 +388,17 @@ async def send_draft(bot: Bot, chat: Target, service: Service, draft: Draft, *, 
     if draft.status == 'approving':
         title = '📝 <b>Протокол утверждён</b>\n<i>Нужно повторить отправку.</i>'
         row = [_button('🔁 Повторить отправку', f'p:approve:{key}')]
+    if draft.leader_absent:
+        row.append(meeting_assignment_telegram.protocol_button(draft.id, draft.revision, _scope(service)))
     pages = telegram_html_pages([*title.splitlines(), '', *_protocol_lines(draft.body)])
     for index, part in enumerate(pages):
-        await _send(bot, chat, part, parse_mode=ParseMode.HTML,
-                    reply_markup=InlineKeyboardMarkup([row]) if row and index == len(pages) - 1 else None)
+        last = index == len(pages) - 1
+        message = await _send(bot, chat, part, parse_mode=ParseMode.HTML,
+                              reply_markup=InlineKeyboardMarkup([row]) if row and last else None)
+        if draft.leader_absent and message:
+            chat_id, thread = (chat.chat_id, chat.thread_id) if isinstance(chat, Destination) else (chat, 0)
+            await asyncio.to_thread(MeetingAssignments(service).protocol_message, chat_id, thread,
+                                    message.message_id, draft.id)
 
 
 async def send_welcome(bot: Bot, chat: Target, *, examples: tuple[str, ...] = ()) -> None:
@@ -473,6 +486,49 @@ def _flow_button(service: Service, label: str, action: str, key: str | int = 0) 
     return _button(label, f'l:{action}:{key}:{_scope(service)}')
 
 
+MATRIX_SECTIONS = {'routine': Quadrant.ROUTINE, 'digestmatrix': Quadrant.DIGEST}
+
+
+def _matrix_board(service: Service, state, summary) -> tuple[str, list[list[InlineKeyboardButton]]]:
+    counts = Counter(line.lane for line in summary.lines)
+    reviewed = sum(line.section == 'done' or line.lane in (1, 2) and line.section == 'delegated'
+                   for line in summary.lines)
+    count = len(summary.lines)
+    heading = (f'Из {count} непрочитанных · разобрано вами {reviewed}' if reviewed else f'{count} непрочитанных')
+    text = (f'<b>{heading}</b>\n'
+            f'Важное · не срочное {counts[1]}  |  Важное · срочное {counts[2]}\n'
+            f'Само разобрал {counts[3]}  |  В сводку {counts[4]}\n'
+            f'Вопросов ко мне {counts[QUESTIONS]}')
+    buttons = [
+        [_flow_button(service, f'Важное · не срочное ({counts[1]})', 'open', 1),
+         _flow_button(service, f'Важное · срочное ({counts[2]})', 'open', 2)],
+        [_flow_button(service, f'Само разобрал ({counts[3]})', 'show', 'routine'),
+         _flow_button(service, f'В сводку ({counts[4]})', 'show', 'digestmatrix')],
+        [_flow_button(service, 'Разобрать по порядку', 'open'),
+         _flow_button(service, f'Вопросы ({counts[QUESTIONS]})', 'open', QUESTIONS)],
+    ]
+    reviews = {line.review: line for line in reversed(summary.lines) if line.review}
+    if reviews:
+        buttons.append([_flow_button(service, f'Автопилот ({len(reviews)})', 'show', 'autopilot')])
+    lane = MATRIX_SECTIONS.get(state.section)
+    if lane or state.section == 'autopilot':
+        title = LABELS[lane] if lane else 'Действия автопилота'
+        lines = [line for line in summary.lines if line.lane == lane] if lane else list(reviews.values())
+        section_pages = pages([line.text for line in lines], heading=f'{text}\n\n<b>{title}</b>')
+        page = min(state.page, len(section_pages) - 1)
+        text = section_pages[page] if lines else f'{section_pages[page]}\nПисем в этом квадранте пока нет.'
+        nav = []
+        if page:
+            nav.append(_flow_button(service, '←', 'page', page - 1))
+        if page + 1 < len(section_pages):
+            nav.append(_flow_button(service, f'{page + 2}/{len(section_pages)} →', 'page', page + 1))
+        buttons.append([*nav, _flow_button(service, 'Свернуть', 'hide')])
+        if state.section == 'autopilot':
+            buttons.extend([_flow_button(service, 'На проверку · ' + compact_text(line.text.split(' · ')[1], 31),
+                                         'review', line.review)] for line in lines[page * PAGE_SIZE:(page + 1) * PAGE_SIZE])
+    return text, buttons
+
+
 async def _edit_flow_message(bot: Bot, chat: Destination, message: int, text: str, markup) -> bool:
     try:
         await bot.edit_message_text(chat_id=chat.chat_id, message_id=message, text=text, reply_markup=markup,
@@ -492,7 +548,9 @@ async def publish_mail_flow(bot: Bot, chat: Destination, service: Service, *, al
     summary = await asyncio.to_thread(flow.summary)
     text = escape(summary.heading(), quote=False)
     buttons = [[_flow_button(service, f'Разобрать ({summary.waiting})', 'open')]]
-    if state.section:
+    if service.settings.mail_matrix:
+        text, buttons = _matrix_board(service, state, summary)
+    elif state.section:
         section = [line for line in summary.lines if line.section == state.section]
         if state.section == 'auto':
             section += [line for line in summary.lines if line.section == 'delegated' and line.review]
@@ -539,11 +597,11 @@ async def publish_mail_flow(bot: Bot, chat: Destination, service: Service, *, al
         identifier = message.message_id
     if (identifier, pinned, digest) != (state.summary, state.pinned, state.digest):
         await asyncio.to_thread(flow.update, summary=identifier, pinned=pinned, digest=digest)
-    if not pinned:
+    if chat.thread_id and not pinned:
         if not await bot.pin_chat_message(chat_id=chat.chat_id, message_id=identifier, disable_notification=True):
             raise RuntimeError('Telegram не подтвердил закрепление сводки почты.')
         await asyncio.to_thread(flow.update, pinned=True)
-    if alerts:
+    if alerts and not service.settings.mail_matrix:
         for line in summary.lines:
             key = f'urgent:{line.item}'
             if line.urgent and not await asyncio.to_thread(flow.alerted, key):
@@ -557,7 +615,19 @@ async def publish_mail_flow(bot: Bot, chat: Destination, service: Service, *, al
 def _queue_message(service: Service, view: QueueView, *, page: int = 0, **kwargs):
     generation = view.state.generation
     buttons = []
-    if not view.cards:
+    position = f'{view.state.position} из {view.state.position + view.remaining - 1}'
+    if view.question:
+        item, mail, count = view.question
+        subject = escape(compact_text(mail.subject or 'Без темы', 180) + copies_label(count))
+        sender = escape(compact_text(mail.from_name or mail.from_email, 100))
+        body = escape(compact_text(mail.body, 2000) or 'В письме нет текста.', quote=False)
+        text = (f'<b>{position} · Вопрос о квадранте</b>\n{sender}\n<b>{subject}</b>\n'
+                f'<blockquote expandable>{body}</blockquote>\n{escape(view.mark.question)}\n'
+                'Это письмо важное? Срочное?')
+        choices = [_flow_button(service, label, 'class', f'{generation}.{item}.{quadrant.value}')
+                   for quadrant, label in LABELS.items()]
+        buttons.extend((choices[:2], choices[2:]))
+    elif not view.cards:
         text = 'Очередь разобрана. Новые письма появятся в сводке.'
     elif len(view.cards) > 1:
         count = len(view.cards)
@@ -567,6 +637,8 @@ def _queue_message(service: Service, view: QueueView, *, page: int = 0, **kwargs
         end = view.state.position + count - 1
         total = view.state.position + view.remaining - 1
         heading = f'<b>{view.state.position}–{end} из {total} · {count} похожих</b>\n{escape(title)}'
+        if view.mark:
+            heading += f'\n{LABELS[view.mark.quadrant]}'
         lines = []
         for card in view.cards:
             action = 'поручить' if assignee else 'ответить'
@@ -590,24 +662,24 @@ def _queue_message(service: Service, view: QueueView, *, page: int = 0, **kwargs
         buttons.extend([[_flow_button(service, 'Утвердить все', 'approve', generation),
                          _flow_button(service, 'Разобрать по одному', 'single', generation)]])
     else:
-        text, markup = _card_markup(service, view.cards[0],
-                                    heading=f'{view.state.position} из {view.state.position + view.remaining - 1}',
-                                    **kwargs)
+        heading = f'{position} · {LABELS[view.mark.quadrant]}' if view.mark else position
+        text, markup = _card_markup(service, view.cards[0], heading=heading, **kwargs)
         buttons.extend(markup.inline_keyboard if markup else ())
-    if view.cards and not kwargs.get('mode'):
+    if (view.cards or view.question) and not kwargs.get('mode'):
         buttons.append([_flow_button(service, 'Пропустить', 'skip', generation),
                         _flow_button(service, 'Позже', 'later', generation)])
     if card := view.remember:
         if len(telegram_visible_text(text).encode('utf-16-le')) // 2 < 3960:
             text += '\nЗапомнить правку к письму «' + escape(compact_text(card.mail.subject, 55), quote=False) + '»?'
-        data = f'{card.item}:{card.response.revision}:{_scope(service)}'
+        data = f'{card.item}:{card.callback_revision}:{_scope(service)}'
         buttons.append([_button('Да, запомнить', f'm:yes:{data}'), _button('Нет', f'm:no:{data}')])
     return text, InlineKeyboardMarkup(buttons) if buttons else None
 
 
 async def publish_mail_queue(bot: Bot, chat: Destination, service: Service, flow: MailFlow, *,
-                             operation: str = 'open', generation: int | None = None, page: int = 0, **kwargs):
-    view = await asyncio.to_thread(flow.view, operation, generation)
+                             operation: str = '', generation: int | None = None, page: int = 0,
+                             lane: int = 0, **kwargs):
+    view = await asyncio.to_thread(flow.view, operation, generation, lane=lane)
     text, markup = _queue_message(service, view, page=page, **kwargs)
     message = view.state.queue
     if message is None or not await _edit_flow_message(bot, chat, message, text, markup):
@@ -623,6 +695,7 @@ class TelegramUI:
         self.transcribe = transcribe
         self.providers = chat_providers(settings.env()) if providers is None else providers
         self.workspace = workspace
+        self.private_mail_lock = asyncio.Lock()
         owner_profile = settings.chats().get(settings.topic_owner) if workspace else None
         self.topic_users = {settings.topic_owner}
         if owner_profile:
@@ -696,6 +769,22 @@ class TelegramUI:
             await asyncio.to_thread(service.reset_chat)
             context.chat_data.pop(self.state_key(update, 'mail_input'), None)
             await _text(context.bot, chat, 'История диалога и неподтверждённые предложения очищены.')
+        elif command == '/reset_mail_demo':
+            if not service.settings.demo or not service.settings.mail_matrix or workspace is None:
+                await _text(context.bot, chat, 'Сброс доступен в демо-группе с темой «Почта».')
+                return
+            chat = workspace.destination(Event.MAIL_APPROVAL)
+            flow = MailFlow(service, chat.chat_id, chat.thread_id)
+            async with workspace.mail_lock:
+                await asyncio.to_thread(service.reset_demo_mail)
+                state = await asyncio.to_thread(flow.state)
+                context.chat_data.pop(self.state_key(update, 'mail_input', target=chat), None)
+                await asyncio.to_thread(flow.update, digest='', section='', page=0, active=(), lane=0,
+                                        position=1, singles=(), generation=state.generation + 1)
+                if state.queue and not await _edit_flow_message(context.bot, chat, state.queue,
+                                                               'Откройте очередь с табло «Почта».', None):
+                    await asyncio.to_thread(flow.update, queue=None)
+                await publish_mail_flow(context.bot, chat, service, alerts=False)
         elif command in ('/metrics', '/hours'):
             await send_hours(context.bot, self.target(update, Event.CONVERSATION), service, legacy=command == '/metrics')
         elif command == '/tasks':
@@ -796,8 +885,9 @@ class TelegramUI:
                     if operation == 'close':
                         await send_assignment_board(context.bot, chat, service)
                 return
-            if kind == 'l' or kind == 'm' and self._mail_flow(chat, service):
-                async with self.workspace.mail_lock:
+            if kind in ('l', 'm') and self._mail_flow(chat, service):
+                lock = self.workspace.mail_lock if isinstance(chat, Destination) else self.private_mail_lock
+                async with lock:
                     if kind == 'l':
                         await self._flow_callback(update, context, service, chat, operation, key)
                     else:
@@ -860,10 +950,14 @@ class TelegramUI:
                                    'Голосом скажите «Было … Стало …».')
             else:
                 result = await asyncio.to_thread(service.approve_protocol, item, int(version[0]))
-                await query.edit_message_reply_markup(reply_markup=None)
+                markup = None
+                if result.startswith('Протокол утверждён. Для отправки поручений'):
+                    button = meeting_assignment_telegram.protocol_button(item, int(version[0]), scope)
+                    markup = InlineKeyboardMarkup([[button]])
+                await query.edit_message_reply_markup(reply_markup=markup)
                 await _text(context.bot, chat, result)
         except ValueError as exc:
-            if isinstance(chat, Destination) and kind in ('l', 'm'):
+            if kind in ('l', 'm') and self._mail_flow(chat, service):
                 await query.answer(str(exc), show_alert=True)
             else:
                 await _text(context.bot, chat, str(exc))
@@ -871,6 +965,8 @@ class TelegramUI:
     def _mail_flow(self, chat: Target, service: Service) -> MailFlow | None:
         if self.workspace and isinstance(chat, Destination) and chat == self.workspace.destination(Event.MAIL_APPROVAL):
             return MailFlow(service, chat.chat_id, chat.thread_id)
+        if isinstance(chat, int) and service.settings.mail_matrix:
+            return MailFlow(service, chat, 0)
         return None
 
     async def _flow_callback(self, update: Update, context: Context, service: Service, chat: Target,
@@ -878,6 +974,7 @@ class TelegramUI:
         flow = self._mail_flow(chat, service)
         if flow is None:
             return
+        target = chat if isinstance(chat, Destination) else Destination(chat, 0)
         state = await asyncio.to_thread(flow.state)
         message = update.effective_message.message_id
         if operation in ('show', 'hide', 'page', 'review'):
@@ -889,19 +986,27 @@ class TelegramUI:
             elif operation == 'page' and state.section:
                 await asyncio.to_thread(flow.update, page=int(key))
             else:
-                section = key if operation == 'show' and key in SECTION else ''
+                sections = (*MATRIX_SECTIONS, 'autopilot') if service.settings.mail_matrix else SECTION
+                section = key if operation == 'show' and key in sections else ''
                 await asyncio.to_thread(flow.update, section=section, page=0)
         elif operation == 'open' or message == state.queue:
             context.chat_data.pop(self.state_key(update, 'mail_input'), None)
             generation, page = None, 0
-            if operation == 'batchpage':
+            lane = 0
+            if operation == 'class' and service.settings.mail_matrix:
+                generation, item, quadrant = map(int, key.split('.'))
+                await asyncio.to_thread(flow.resolve_question, item, Quadrant(quadrant), generation)
+                operation, generation = '', None
+            elif operation == 'batchpage':
                 generation, page = map(int, key.split('.'))
                 operation = ''
-            elif operation != 'open':
+            elif operation == 'open':
+                lane = int(key) if key in ('1', '2', str(QUESTIONS)) else 0
+            else:
                 generation = int(key)
-            await publish_mail_queue(context.bot, chat, service, flow,
-                                     operation=operation, generation=generation, page=page)
-        await publish_mail_flow(context.bot, chat, service, alerts=False)
+            await publish_mail_queue(context.bot, target, service, flow,
+                                     operation=operation, generation=generation, page=page, lane=lane)
+        await publish_mail_flow(context.bot, target, service, alerts=False)
 
     def mail_input(self, update: Update, context: Context, service: Service) -> MailInput | None:
         entry = context.chat_data.get(self.state_key(update, 'mail_input'))
@@ -925,10 +1030,11 @@ class TelegramUI:
                           **kwargs) -> None:
         flow = self._mail_flow(chat, service)
         if flow is not None and (await asyncio.to_thread(flow.state)).queue == message:
+            target = chat if isinstance(chat, Destination) else Destination(chat, 0)
             if card.response.finished and service.settings.managed_mail:
                 await asyncio.to_thread(service._process_managed_mail)
-            await publish_mail_queue(bot, chat, service, flow, **kwargs)
-            await publish_mail_flow(bot, chat, service, alerts=False)
+            await publish_mail_queue(bot, target, service, flow, **kwargs)
+            await publish_mail_flow(bot, target, service, alerts=False)
             return
         text, markup = _card_markup(service, card, **kwargs)
         chat_id = chat.chat_id if isinstance(chat, Destination) else chat
@@ -957,7 +1063,7 @@ class TelegramUI:
         async def paint(*, mode='', hint='', choices=()):
             await self._paint_mail(context.bot, chat, message, service, card, mode=mode, hint=hint, choices=choices)
 
-        if (version and int(version[0]) != revision) or (not version and operation in ('approve', 'reject')):
+        if (version and version[0] != card.callback_revision) or (not version and operation in ('approve', 'reject')):
             await paint()
             return
         if operation in ('fullmail', 'fullreply'):
@@ -1064,7 +1170,8 @@ class TelegramUI:
                 if flow is None:
                     await self._edit_mail(update, context, service, mail_input, text)
                 else:
-                    async with self.workspace.mail_lock:
+                    lock = self.workspace.mail_lock if isinstance(chat, Destination) else self.private_mail_lock
+                    async with lock:
                         state = await asyncio.to_thread(flow.state)
                         if state.queue != mail_input.message or state.active == ((mail_input.item, mail_input.revision),):
                             await self._edit_mail(update, context, service, mail_input, text)
@@ -1148,11 +1255,14 @@ async def send_followup_notice(bot: Bot, chat: Target, service: Service, notice:
     await _text(bot, chat, text, markup=markup)
 
 
-async def send_task_notices(bot: Bot, chat: Target, service: Service) -> None:
+async def send_task_notices(bot: Bot, chat: Target, service: Service, *, owner: int,
+                            workspace: Workspace | None = None) -> None:
     for key, text, kind, task in await asyncio.to_thread(service.telegram_assignment_notices):
         await send_assignment_notice(bot, chat, service, text, kind, task)
         await asyncio.to_thread(service.mark_telegram_sent, key)
     for notice in await asyncio.to_thread(service.tick_followup):
+        if await meeting_assignment_telegram.send_notice(bot, owner, service, notice, workspace=workspace):
+            continue
         await send_followup_notice(bot, chat, service, notice)
         await asyncio.to_thread(service.acknowledge_followup, notice.id)
 
@@ -1186,13 +1296,40 @@ def weekly_due(profile: Profile, now: datetime) -> tuple[str, date] | None:
 
 async def tick_chat(bot: Bot, settings: Settings, chat: int, profile: str,
                     now: datetime | None = None, *, workspace: Workspace | None = None,
-                    transport: MailTransport | None = None) -> None:
+                    transport: MailTransport | None = None, meetings: bool = True,
+                    private_mail_lock: asyncio.Lock | None = None) -> None:
     service = await asyncio.to_thread(Service, settings, profile, **({'clock': lambda: now} if now else {}))
+    operations = _tick_operations(bot, service, chat, now, workspace=workspace, transport=transport,
+                                  private_mail_lock=private_mail_lock)
+    if meetings:
+        await asyncio.gather(operations, _publish_meetings(bot, service, chat, workspace))
+    else:
+        await operations
+
+
+async def _publish_meetings(bot: Bot, service: Service, chat: int, workspace: Workspace | None) -> None:
+    target = workspace.destination(Event.PROTOCOL_APPROVAL) if workspace else chat
+    if service.settings.meeting_output:
+        await asyncio.to_thread(service.import_meeting_outbox, service.settings.meeting_output)
+    for draft in await asyncio.to_thread(service.drafts, unannounced=True):
+        await send_draft(bot, target, service, draft)
+        await asyncio.to_thread(service.mark_announced, draft.id)
+    if service.settings.managed_mail or workspace:
+        for key, text in await asyncio.to_thread(service.meeting_updates):
+            markup = InlineKeyboardMarkup([[_button('Рассмотрено', f'q:ack:{key}:{_scope(service)}')]])
+            await _text(bot, target, text, markup=markup)
+            await asyncio.to_thread(service.mark_telegram_sent, key)
+
+
+async def _tick_operations(bot: Bot, service: Service, chat: int, now: datetime | None, *,
+                           workspace: Workspace | None, transport: MailTransport | None,
+                           private_mail_lock: asyncio.Lock | None) -> None:
+    settings = service.settings
     def destination(event: Event) -> Target:
         return workspace.destination(event) if workspace else chat
 
     instant = now or service.clock()
-    use_imap = settings.mail_source == 'imap' and not settings.demo and profile == settings.dataset_profile
+    use_imap = (settings.mail_source == 'imap' and not settings.demo and service.profile.id == settings.dataset_profile)
     if use_imap:
         try:
             await asyncio.to_thread(service.ingest)
@@ -1212,8 +1349,6 @@ async def tick_chat(bot: Bot, settings: Settings, chat: int, profile: str,
                 sent_plan = True
     if (not settings.demo or now is not None) and not use_imap:
         await asyncio.to_thread(service.ingest)
-    if settings.meeting_output:
-        await asyncio.to_thread(service.import_meeting_outbox, settings.meeting_output)
     if workspace and not sent_plan and (settings.demo or local.time() >= service.profile.morning_at):
         try:
             await send_plan(bot, chat, service, workspace=workspace)
@@ -1222,18 +1357,15 @@ async def tick_chat(bot: Bot, settings: Settings, chat: int, profile: str,
     if workspace and settings.managed_mail:
         async with workspace.mail_lock:
             await publish_mail_flow(bot, workspace.destination(Event.MAIL_APPROVAL), service)
+    elif settings.managed_mail and settings.mail_matrix:
+        async with private_mail_lock or asyncio.Lock():
+            await publish_mail_flow(bot, Destination(chat, 0), service)
     elif settings.managed_mail:
         await send_pending_mail(bot, chat, service)
+    await meeting_assignment_telegram.drain(bot, service, workspace=workspace)
     if settings.managed_mail or workspace:
         await asyncio.to_thread(service.remind, local.date())
-        await send_task_notices(bot, destination(Event.ASSIGNMENT_PENDING), service)
-        for key, text in await asyncio.to_thread(service.meeting_updates):
-            markup = InlineKeyboardMarkup([[_button('Рассмотрено', f'q:ack:{key}:{_scope(service)}')]])
-            await _text(bot, destination(Event.MEETING_WRAPUP), text, markup=markup)
-            await asyncio.to_thread(service.mark_telegram_sent, key)
-    for draft in await asyncio.to_thread(service.drafts, unannounced=True):
-        await send_draft(bot, destination(Event.PROTOCOL_APPROVAL), service, draft)
-        await asyncio.to_thread(service.mark_announced, draft.id)
+        await send_task_notices(bot, destination(Event.ASSIGNMENT_PENDING), service, owner=chat, workspace=workspace)
     try:
         for key, selector in await asyncio.to_thread(service.due_briefings):
             await send_briefing(bot, destination(Event.DAY_PLAN_UPDATED), service, selector)
@@ -1250,17 +1382,30 @@ async def tick_chat(bot: Bot, settings: Settings, chat: int, profile: str,
         await asyncio.to_thread(service.flush_calendar)
     except CalendarError as exc:
         LOG.warning('Запись в календарь: %s', exc)
-    if transport is not None and profile == settings.dataset_profile:
+    if transport is not None and service.profile.id == settings.dataset_profile:
         await asyncio.to_thread(service.flush_mail, transport)
 
 
 async def _schedule(application: Application, settings: Settings, workspace: Workspace | None,
-                    transport: MailTransport | None) -> None:
+                    transport: MailTransport | None, private_mail_lock: asyncio.Lock | None = None) -> None:
+    async def mail_tick(chat: int, profile: str, group: Workspace | None) -> None:
+        await tick_chat(application.bot, settings, chat, profile, workspace=group, transport=transport, meetings=False,
+                        private_mail_lock=private_mail_lock)
+
+    async def meeting_tick(chat: int, profile: str, group: Workspace | None) -> None:
+        service = await asyncio.to_thread(Service, settings, profile)
+        await _publish_meetings(application.bot, service, chat, group)
+
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(_repeat_tick(settings, workspace, mail_tick, interval=15))
+        tasks.create_task(_repeat_tick(settings, workspace, meeting_tick, interval=3))
+
+
+async def _repeat_tick(settings: Settings, workspace: Workspace | None, tick, *, interval: float) -> None:
     while True:
         try:
             jobs = await asyncio.gather(*(
-                tick_chat(application.bot, settings, chat, profile,
-                          workspace=workspace if chat == settings.topic_owner else None, transport=transport)
+                tick(chat, profile, workspace if chat == settings.topic_owner else None)
                 for chat, profile in settings.chats().items()
             ), return_exceptions=True)
             for result in jobs:
@@ -1268,7 +1413,7 @@ async def _schedule(application: Application, settings: Settings, workspace: Wor
                     LOG.warning('Ошибка планировщика: %s', type(result).__name__)
         except ValueError as exc:
             LOG.warning('%s', exc)
-        await asyncio.sleep(15)
+        await asyncio.sleep(interval)
 
 
 def build_application(settings: Settings, transcribe: Transcribe | None = None) -> Application:
@@ -1286,7 +1431,14 @@ def build_application(settings: Settings, transcribe: Transcribe | None = None) 
     transport = MailTransport.from_config(config) if settings.mail_source == 'csv' else None
 
     async def start(application: Application) -> None:
-        application.bot_data['scheduler'] = asyncio.create_task(_schedule(application, settings, workspace, transport))
+        if workspace:
+            try:
+                await workspace.ensure_team(application.bot)
+            except (TelegramError, OSError, ValueError, KeyError) as exc:
+                LOG.warning('Не удалось подготовить тему «Команда»: %s', type(exc).__name__)
+        application.bot_data['scheduler'] = asyncio.create_task(
+            _schedule(application, settings, workspace, transport, ui.private_mail_lock),
+        )
 
     async def stop(application: Application) -> None:
         task = application.bot_data.pop('scheduler', None)
@@ -1306,7 +1458,8 @@ def build_application(settings: Settings, transcribe: Transcribe | None = None) 
                    .get_updates_request(HTTPXRequest(connect_timeout=20, read_timeout=60, write_timeout=40, pool_timeout=30)))
     app = (builder.defaults(Defaults(parse_mode=ParseMode.HTML))
            .post_init(start).post_stop(stop).post_shutdown(stop).build())
-    app.add_handler(CommandHandler(['start', 'plan', 'metrics', 'hours', 'tasks', 'protect', 'brief', 'protocol', 'profile', 'ask', 'reset', 'id'], ui.command))
+    app.add_handler(CommandHandler(['start', 'plan', 'metrics', 'hours', 'tasks', 'protect', 'brief', 'protocol',
+                                    'profile', 'ask', 'reset', 'reset_mail_demo', 'id'], ui.command))
     app.add_handler(CallbackQueryHandler(
         ui.callback, pattern=r'^(?:m:(?:approve|reject|delegate|edit):\d+(?::\d+)?'
                              r'|m:(?:ready|other|back|yes|no|fullmail|fullreply):\d+:\d+'
@@ -1319,9 +1472,11 @@ def build_application(settings: Settings, transcribe: Transcribe | None = None) 
                              r'|k:show:\d{4}-\d{2}-\d{2}|k:add:\d{4}-\d{2}-\d{2}:[0-9a-f]{12}'
                              r'|(?:q:ack|x:review):[0-9a-f]{24}'
                              r'|l:(?:open|hide|page|skip|later|approve|single):\d+'
-                             r'|l:batchpage:\d+\.\d+|l:show:[a-z]+|l:review:[0-9a-f]{24}):[0-9a-f]{10}$'))
+                             r'|l:batchpage:\d+\.\d+|l:class:\d+\.\d+\.[1-4]'
+                             r'|l:show:[a-z]+|l:review:[0-9a-f]{24}):[0-9a-f]{10}$'))
     app.add_handler(MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.VOICE, ui.edit))
     app.add_error_handler(report_error)
+    meeting_assignment_telegram.register_handlers(app, ui)
     register_handlers(app, ui)
     return app
 

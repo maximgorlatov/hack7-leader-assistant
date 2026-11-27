@@ -188,7 +188,7 @@ def make_recording(config, monkeypatch, *, title='Встреча <SMB>'):
         'followups': [{'title': 'Сверка витрины', 'start': '2026-12-09T11:00:00+03:00',
                        'end': '2026-12-09T11:30:00+03:00', 'sources': [1]}],
     }
-    monkeypatch.setattr(meeting_protocol, 'draft_protocol', lambda _: notes)
+    monkeypatch.setattr(meeting_protocol, 'draft_protocol', lambda _, **kwargs: notes)
     meeting = meeting_protocol.Meeting('p01', title, DAY.date().isoformat(), RECIPIENTS, config.demo)
     folder = meeting.save_transcript(config.meeting_output, [Segment(1, 0, 3, 'Анна подготовит отчёт к завтра.')],
                                      error=None, ended_at=DAY + timedelta(hours=2, minutes=30))

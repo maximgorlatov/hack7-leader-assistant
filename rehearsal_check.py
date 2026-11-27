@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -86,15 +87,16 @@ def check_protocol(meeting_output: Path, scratch: Path) -> str:
     shutil.copyfile(latest / 'transcript.json', target / 'transcript.json')
     if (latest / 'dialog.txt').is_file():
         shutil.copyfile(latest / 'dialog.txt', target / 'dialog.txt')
-    result = finalize(target, draft_builder=offline_draft)
+    result = finalize(target, ended_at=time.monotonic(), draft_builder=offline_draft)
     text = result.read_text(encoding='utf-8')
     protocol = parse_protocol(text, str(result))
     outbox = json.loads((target / 'telegram-approval.json').read_text(encoding='utf-8'))
     if outbox['protocol'] != text or protocol.day is None or outbox['date'] != protocol.day.isoformat():
         raise ValueError('Протокол и заявка на утверждение расходятся')
-    if not outbox['recipients']:
+    if not (outbox['recipients'] or outbox['leader_absent']):
         raise ValueError(f'Встреча {latest.name}: протокол собран, для утверждения нужен --recipient')
-    return f'{latest.name}, {protocol.day:%d.%m.%Y}, протокол и заявка собраны локально'
+    duration = json.loads((target / 'metrics.json').read_text(encoding='utf-8'))['end_to_protocol_seconds']
+    return f'{latest.name}, {protocol.day:%d.%m.%Y}, протокол и заявка собраны локально · {duration:.3f} с офлайн'
 
 
 def check(label: str, action: Callable[[], str]) -> bool:
@@ -124,7 +126,7 @@ def main() -> int:
         env = dict(os.environ, TMPDIR=str(scratch), PYTHONDONTWRITEBYTECODE='1')
         test_env = {key: value for key, value in env.items()
                     if not key.startswith(('ASSISTANT_', 'MODEL_', 'DEEPGRAM_', 'SPEECHKIT_',
-                                           'TELEGRAM_', 'WEB_', 'CHAT_PROVIDER', 'CLAUDE_', 'CODEX_LIB_PATH'))
+                                           'TELEGRAM_', 'WEB_', 'MEETING_MODEL_', 'GEMINI_', 'CHAT_PROVIDER', 'CLAUDE_', 'CODEX_LIB_PATH'))
                     and key != 'RECORDER_CHROMIUM'}
 
         def protocol() -> str:
@@ -137,7 +139,7 @@ def main() -> int:
 
                 output = scratch / 'offline-meeting-output'
                 meeting = Meeting('p01', 'Проверка протокола', moscow_today().isoformat(),
-                                  ('fixture@example.invalid',), demo=True)
+                                  demo=True, leader_absent=True)
                 meeting.save_transcript(output, [Segment(0, 0, 2, 'Сверим прогноз?')], error=None)
             else:
                 output = args.meeting_output or Settings.load(config, demo=True).meeting_output
@@ -147,7 +149,7 @@ def main() -> int:
             check('Импорт модулей', lambda: run_command('-c', IMPORTS, env=test_env, timeout=30)),
             check('Тесты без браузера', lambda: check_tests(scratch, test_env)),
             check('История Telegram в dry-run', lambda: run_command(
-                'seed_history.py', '--dry-run', '--env-file', str(config), env=env)),
+                '-m', 'seed_history', '--dry-run', '--env-file', str(config), env=env)),
             check('Сборка протокола из последней встречи', protocol),
         ]
         if not args.offline:

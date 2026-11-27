@@ -63,6 +63,12 @@ class MailCard:
     proposal: MailDecision
     response: MailResponse
     review: bool = False
+    digest_preferred: bool = False
+    cycle: int = 0
+
+    @property
+    def callback_revision(self) -> str:
+        return f'{self.cycle:08d}{self.response.revision}' if self.cycle else str(self.response.revision)
 
 
 def rewrite_response(mail: Email, response: MailResponse, note: str, providers: tuple[ChatProvider, ...],
@@ -158,7 +164,7 @@ def render_mail_card(card: MailCard, organization: Organization, timezone: tzinf
                      status: str = '', heading: str = '', draft: bool = False) -> tuple[str, InlineKeyboardMarkup | None]:
     mail, response = card.mail, card.response
     esc = partial(escape, quote=False)
-    key = f'{card.item}:{response.revision}'
+    key = f'{card.item}:{card.callback_revision}'
     def button(label: str, action: str, argument: str = '') -> InlineKeyboardButton:
         suffix = f':{argument}' if argument else ''
         return InlineKeyboardButton(label, callback_data=f'm:{action}:{key}{suffix}:{scope}')
@@ -196,7 +202,10 @@ def render_mail_card(card: MailCard, organization: Organization, timezone: tzinf
              f'<b>Суть:</b> {esc(_summary(mail))}']
     body = mail.body or 'В письме нет текста.'
     action = f'Поручить {person.name} · {reason}' if person else f'Ответить · {reason}'
-    if not response.text:
+    prefer_digest = card.digest_preferred and not response.edited and not person
+    if prefer_digest:
+        action = 'Включить письмо в сводку'
+    elif not response.text:
         action = reason
     elif card.proposal.amount_kopecks is not None and response.revision == 1:
         action = f'Утвердить расход · {reason}'
@@ -229,10 +238,14 @@ def render_mail_card(card: MailCard, organization: Organization, timezone: tzinf
         else:
             rows.append([button('Поправить', 'edit'), button('Отмена', 'back')])
     else:
-        if person or ADDRESS.fullmatch(mail.reply_address):
+        if prefer_digest:
+            rows.append([button('В сводку', 'reject'), button('✏️ Поправить', 'edit')])
+        elif person or ADDRESS.fullmatch(mail.reply_address):
             rows.append([button('✅ Утвердить и поручить' if person else 'Сохранить черновик' if draft else '✅ Отправить', 'approve'),
                          button('✏️ Поправить', 'edit')])
-        rows.extend(([button('👉 Поручить другому', 'delegate')], [button('❌ Не отвечать', 'reject')]))
+        rows.append([button('👉 Поручить другому', 'delegate')])
+        if not prefer_digest:
+            rows.append([button('❌ Не отвечать', 'reject')])
     # Reserve room for the message prefix added by the history publisher.
     available = (3800 if heading else 4050) - len(telegram_visible_text('\n'.join(lines)).encode('utf-16-le')) // 2
     body_size = len(body.encode('utf-16-le')) // 2

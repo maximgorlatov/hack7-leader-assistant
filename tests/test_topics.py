@@ -1,9 +1,11 @@
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
 
-from assistant.topics import EVENT_TOPICS, TOPIC_NAMES, Event, Topic, Workspace
+from assistant.topics import EVENT_TOPICS, TOPIC_NAMES, Destination, Event, Topic, Workspace
+from test_integrations import run_async
 
 
 class Bot:
@@ -16,6 +18,7 @@ class Bot:
         self.calls.append(('createForumTopic', kwargs))
         if kwargs['name'] == TOPIC_NAMES[Topic.DAY_PLAN] and self.fail_creation:
             raise OSError('network')
+        await asyncio.sleep(0)
         return SimpleNamespace(message_thread_id=len(self.calls))
 
     async def send_message(self, **kwargs):
@@ -28,6 +31,32 @@ class Bot:
 
     async def edit_message_text(self, **kwargs):
         self.calls.append(('editMessageText', kwargs))
+
+
+def test_team_topic_is_created_once_across_bot_restarts(tmp_path):
+    path = tmp_path / 'topics.json'
+    topics = {name: i for i, (topic, name) in enumerate(TOPIC_NAMES.items(), 10) if topic != Topic.TEAM}
+    path.write_text(json.dumps({'chat_id': -100123, 'topics': topics}))
+
+    async def scenario():
+        bot = Bot()
+        workspace = Workspace.load(path)
+        assert workspace.team is None
+        concurrent = Workspace.load(path)
+        await asyncio.gather(workspace.ensure_team(bot), concurrent.ensure_team(bot))
+        restarted = Workspace.load(path)
+        await restarted.ensure_team(bot)
+        assert restarted.team == workspace.team == concurrent.team == Destination(-100123, 1)
+        assert bot.calls == [('createForumTopic', {'chat_id': -100123, 'name': '👥 Команда'})]
+
+        topics['👥 Команда'] = 123
+        path.write_text(json.dumps({'chat_id': -100123, 'topics': topics}))
+        existing = Workspace.load(path)
+        await existing.ensure_team(bot)
+        assert existing.team.thread_id == 123
+        assert len(bot.calls) == 1
+
+    run_async(scenario())
 
 
 def test_topics_and_pinned_plan_resume_without_duplicates():
@@ -57,7 +86,7 @@ def test_topics_and_pinned_plan_resume_without_duplicates():
         await workspace.upsert_plan(bot, 'Изменённый план', save=events.append)
         with pytest.raises(ValueError, match='одно сообщение'):
             await workspace.upsert_plan(bot, 'x' * 4097, save=events.append)
-        assert bot.calls[6:] == [
+        assert bot.calls[7:] == [
             ('sendMessage', dict(chat_id=-100123, message_thread_id=4, text='План на сегодня', parse_mode=None)),
             ('pinChatMessage', dict(chat_id=-100123, message_id=200, disable_notification=True)),
             ('pinChatMessage', dict(chat_id=-100123, message_id=200, disable_notification=True)),

@@ -11,6 +11,7 @@ from .autonomy import mail_decision_id
 from .delivery import ADDRESS, materialize
 from .mail_cards import MailCard, _shorten
 from .mail_groups import mail_key
+from .mail_matrix import MatrixMark, Quadrant
 from .models import Action, Email, category_key, normalize
 from .morning import _quantity, compact_text, day_label
 from .proactive import reply_draft
@@ -33,6 +34,7 @@ SECTION = {
     'review': 'Ждут контрольного вопроса',
 }
 PAGE_SIZE = 12
+QUESTIONS = 5
 
 
 def is_urgent(mail: Email, today: date) -> bool:
@@ -70,6 +72,7 @@ class FlowState:
     position: int = 1
     generation: int = 0
     singles: tuple[int, ...] = ()
+    lane: int = 0
 
 
 @dataclass(frozen=True)
@@ -79,6 +82,7 @@ class FlowLine:
     urgent: bool = False
     item: int = 0
     review: str = ''
+    lane: int = 0
 
 
 @dataclass(frozen=True)
@@ -107,6 +111,8 @@ class QueueView:
     cards: tuple[MailCard, ...]
     remaining: int
     remember: MailCard | None
+    mark: MatrixMark | None = None
+    question: tuple[int, Email, int] | None = None
 
 
 class MailFlow:
@@ -145,17 +151,25 @@ class MailFlow:
         now = service.clock()
         today = service.today()
         scheduled = {row['item']: row for row in db.execute('SELECT * FROM mail_queue_order')}
+        demo = {row[0] for row in db.execute('SELECT item FROM mail_matrix_demo')} if service.settings.mail_matrix else set()
         actions = [item for item in service._telegram_mail_actions(db, include_sent=True, groups=groups)
-                   if self._available(scheduled.get(item[0]), now)]
+                   if (not demo or item[0] in demo) and self._available(scheduled.get(item[0]), now)]
         def priority(item):
             identifier, mail, *_ = item
             moved = scheduled.get(identifier)
-            urgency, vip = self._priority(mail, today, organization)
             received = mail.received.replace(tzinfo=mail.received.tzinfo or service.profile.timezone)
             skipped = moved['skipped'] if moved else 0
+            if service.settings.mail_matrix:
+                mark = service._matrix_mark(db, identifier)
+                return bool(skipped), self._lane(mark), skipped, received, identifier
+            urgency, vip = self._priority(mail, today, organization)
             return (bool(skipped), skipped, not urgency, not vip, received, identifier)
 
         return sorted(actions, key=priority)
+
+    @staticmethod
+    def _lane(mark: MatrixMark | None) -> int:
+        return (QUESTIONS if mark.question else mark.quadrant) if mark else 0
 
     def _priority(self, mail, today, organization):
         profile = self.service.profile
@@ -178,6 +192,8 @@ class MailFlow:
         today = day or service.today()
         with service.database() as db:
             groups = service._mail_groups(db)
+            matrix = service.settings.mail_matrix and day is None
+            demo = {row[0] for row in db.execute('SELECT item FROM mail_matrix_demo')} if matrix else set()
             actions = self._order(db, groups)
             eligible = {item[0] for item in actions}
             now = service.clock()
@@ -197,8 +213,12 @@ class MailFlow:
                 proposal = service._mail_proposal(db, item)
                 assignee = decision.assignee.name if decision.assignee else ''
                 order = scheduled.get(item)
+                mark = service._matrix_mark(db, item) if matrix else None
+                lane = self._lane(mark)
                 for row in group:
-                    if row['received_day'] != today.isoformat():
+                    if matrix and (not lane or demo and row['id'] not in demo):
+                        continue
+                    if not matrix and row['received_day'] != today.isoformat():
                         if item in eligible and row['received_day'] < today.isoformat():
                             backlog += 1
                         continue
@@ -216,7 +236,7 @@ class MailFlow:
                         section, action = 'delegated', f'Поручено{f" {assignee}" if assignee else ""}'
                     elif resolution == 'autonomous' or decision.action == Action.AUTO:
                         section = 'auto'
-                        action = delivery if mail.imap else 'Ответил'
+                        action = delivery if mail.imap or resolution == 'matrix_routine' else 'Ответил'
                     elif decision.action in (Action.DIGEST, Action.IGNORE):
                         section = 'digest'
                         action = 'В сводку' if decision.action == Action.DIGEST else 'Отфильтровано'
@@ -225,7 +245,8 @@ class MailFlow:
                         if resolution in ('reply', 'approved_proposal'):
                             action = delivery
                         else:
-                            action = 'Без ответа' if resolution == 'reject' else 'Решение принято'
+                            action = {'reject': 'Без ответа', 'matrix_reviewed_digest': 'В сводку'}.get(
+                                resolution, 'Решение принято')
                     elif not self._available(order, now):
                         local = datetime.fromisoformat(order['deferred_until']).astimezone(service.profile.timezone)
                         section, action = 'later', f'Вернётся {local:%d.%m, %H:%M}'
@@ -235,13 +256,25 @@ class MailFlow:
                         section, action = 'review', 'После контрольного вопроса'
                     lines.append(FlowLine(section, line_for(mail, action), is_urgent(mail, today), row['id'],
                                           identity if resolution == 'autonomous'
-                                          and not service._telegram_sent(db, f'reviewed:{identity}') else ''))
+                                          and not service._telegram_sent(db, f'reviewed:{identity}') else '', lane))
             return Summary(today, tuple(lines), len(eligible), backlog)
+
+    def resolve_question(self, item: int, quadrant: Quadrant, generation: int) -> None:
+        service = self.service
+        with service.database() as db:
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                state = self._state(db)
+                if state.generation != generation or state.active != ((item, 0),):
+                    return
+                service._correct_mail_matrix(db, item, quadrant)
+                self._save(db, replace(state, active=(), generation=state.generation + 1))
+            materialize(db, service.directory)
 
     @staticmethod
     def _batch_key(card: MailCard):
         mail, proposal, response = card.mail, card.proposal, card.response
-        if card.review or response.revision != 1 or proposal.amount_kopecks is not None:
+        if card.review or card.digest_preferred or response.revision != 1 or proposal.amount_kopecks is not None:
             return None
         category = category_key(mail.category)
         if response.assignee:
@@ -278,7 +311,7 @@ class MailFlow:
         if service.settings.managed_mail:
             service._process_managed_mail()
 
-    def view(self, operation: str = 'open', generation: int | None = None) -> QueueView:
+    def view(self, operation: str = '', generation: int | None = None, *, lane: int = 0) -> QueueView:
         service = self.service
         if operation == 'approve' and generation is not None:
             self.approve_batch(generation)
@@ -289,6 +322,10 @@ class MailFlow:
                 state = self._state(db)
                 if generation is not None and generation != state.generation:
                     operation = ''
+                if service.settings.mail_matrix and operation == 'open':
+                    if lane != state.lane:
+                        state = replace(state, lane=lane, active=(), position=1, generation=state.generation + 1)
+                        self._save(db, state)
                 if operation in ('skip', 'later') and state.active:
                     if operation == 'later':
                         now = service.clock().astimezone(service.profile.timezone)
@@ -305,6 +342,10 @@ class MailFlow:
                                    ((item, skipped, deferred) for item, _ in state.active))
                 groups = service._mail_groups(db)
                 ordered = self._order(db, groups)
+                marks = ({item[0]: service._matrix_mark(db, item[0]) for item in ordered}
+                         if service.settings.mail_matrix else {})
+                if state.lane:
+                    ordered = [item for item in ordered if self._lane(marks.get(item[0])) == state.lane]
                 pending = {item[0]: item[1] for item in ordered}
                 active = tuple(pair for pair in state.active if pair[0] in pending)
                 if operation == 'single':
@@ -318,7 +359,15 @@ class MailFlow:
                 if not ordered:
                     position = 1
                 active_cards = []
-                if active:
+                question = None
+                mark = None
+                first_item = active[0][0] if active else ordered[0][0] if ordered else None
+                if first_item is not None:
+                    mark = marks.get(first_item)
+                if mark and mark.question:
+                    mail = pending[first_item]
+                    question = first_item, mail, len(groups[mail_key(mail)])
+                elif active:
                     active_cards = [service._card(db, item, group=groups[mail_key(pending[item])]) for item, _ in active]
                 elif ordered:
                     identifier, mail, *_ = ordered[0]
@@ -332,6 +381,7 @@ class MailFlow:
                         skipped = {row[0] for row in db.execute('SELECT item FROM mail_queue_order WHERE skipped > 0')}
                         for item, candidate, *_ in ordered[1:]:
                             if (item in state.singles or (item in skipped) != (identifier in skipped)
+                                    or self._lane(marks.get(item)) != self._lane(mark)
                                     or self._priority(candidate, today, organization) != priority):
                                 continue
                             group = groups[mail_key(candidate)]
@@ -340,6 +390,8 @@ class MailFlow:
                                 # Commit the exact drafts shown when the group is first presented.
                                 active_cards.append(service._card(db, item, group=group))
                 selection = tuple((card.item, card.response.revision) for card in active_cards)
+                if question:
+                    selection = ((question[0], 0),)
                 if selection != state.active or operation in ('skip', 'later', 'single'):
                     state = replace(state, active=selection, position=position, generation=state.generation + 1)
                     self._save(db, state)
@@ -349,7 +401,7 @@ class MailFlow:
                     if saved['edited'] and saved['finished'] and not saved['skipped'] and saved['remembered'] is None:
                         remember = service._card(db, item)
                         break
-        return QueueView(state, tuple(active_cards), len(ordered), remember)
+        return QueueView(state, tuple(active_cards), len(ordered), remember, mark, question)
 
 
 def pages(lines: list[str], *, heading: str, prefix: str = '') -> tuple[str, ...]:

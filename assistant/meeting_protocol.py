@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import fcntl
 import json
-import os
 import tempfile
 import time
 from collections import Counter
@@ -12,10 +11,10 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from uuid import uuid4
 
-from .meeting_services import Segment, gemini_json, model_method
-from .model_usage import model_call, track
+from .meeting_model import meeting_json
+from .meeting_services import Segment
+from .model_usage import track
 from .models import normalize
-from .providers import make_provider
 from .protocols import parse_protocol
 
 _TEXT = {'type': 'string'}
@@ -30,6 +29,10 @@ _SECTIONS = {
 }
 
 
+def _object(fields: dict) -> dict:
+    return {'type': 'object', 'properties': fields, 'required': list(fields), 'additionalProperties': False}
+
+
 def _schema() -> dict:
     fields = {'text': _TEXT, 'sources': _SOURCES}
     sections = {}
@@ -37,14 +40,9 @@ def _schema() -> dict:
         props = dict(fields)
         if key == 'tasks':
             props.update(owner=_NULLABLE_TEXT, due=_NULLABLE_TEXT)
-        sections[key] = {'type': 'array', 'items': {
-            'type': 'object', 'properties': props, 'required': list(props),
-        }}
+        sections[key] = {'type': 'array', 'items': _object(props)}
     event = {'title': _TEXT, 'start': _TEXT, 'end': _TEXT, 'sources': _SOURCES}
-    properties = {'summary': _TEXT, **sections, 'followups': {'type': 'array', 'items': {
-        'type': 'object', 'properties': event, 'required': list(event),
-    }}}
-    return {'type': 'object', 'properties': properties, 'required': list(properties)}
+    return _object({'summary': _TEXT, **sections, 'followups': {'type': 'array', 'items': _object(event)}})
 
 
 @dataclass(frozen=True)
@@ -54,6 +52,7 @@ class Meeting:
     day: str
     recipients: tuple[str, ...] = ()
     demo: bool = False
+    leader_absent: bool = False
 
     def recording_folder(self, root: Path) -> Path:
         folder = root / uuid4().hex
@@ -142,36 +141,9 @@ def draft_protocol(transcript: dict, *, settings: dict | None = None) -> dict:
         'Запиши время в ISO 8601 с часовым поясом. '
         'Не добавляй поручение из вопроса о статусе без нового соглашения.'
     )
-    settings = settings or {}
-    selected = settings.get('MODEL_PROVIDER')
-    payload = json.dumps(transcript, ensure_ascii=False)
-    if selected in ('gigachat', 'compatible'):
-        provider = make_provider(selected, settings)
-        schema = json.dumps(_schema(), ensure_ascii=False)
-        answer = provider.respond(f'{instructions}\nВерни только JSON по схеме {schema}.\nДанные встречи:\n{payload}')
-        from .meeting_dialog import _parse
-
-        return _parse(answer)
-    model = os.environ.get('GEMINI_PROTOCOL_MODEL', 'gemini-3.5-flash-lite')
-    with model_call('gemini', model) as usage:
-        response = gemini_json(model_method(model), {
-            'systemInstruction': {'parts': [{'text': instructions}]},
-            'contents': [{'parts': [{'text': payload}]}],
-            'generationConfig': {
-                'responseMimeType': 'application/json', 'responseJsonSchema': _schema(),
-                'thinkingConfig': {'thinkingLevel': 'MINIMAL'},
-            },
-        }, timeout=35)
-        usage.update(response.get('usageMetadata') or {})
-    try:
-        candidate = response['candidates'][0]
-        if candidate['finishReason'] != 'STOP':
-            raise ValueError('Ответ модели оказался неполным')
-        text = ''.join(part['text'] for part in candidate['content']['parts']
-                       if 'text' in part and not part.get('thought'))
-        return json.loads(text)
-    except (KeyError, IndexError, TypeError, ValueError):
-        raise RuntimeError('Gemini не вернул полный структурированный протокол') from None
+    return meeting_json(instructions, json.dumps(transcript, ensure_ascii=False), _schema(),
+                        settings=settings, step='Модель не подготовила полный структурированный протокол',
+                        retry=True, validate=lambda draft: _render_draft(transcript, draft))
 
 
 def _line(text: str) -> str:
@@ -203,14 +175,21 @@ def render_protocol(transcript: dict, draft: dict) -> str:
         if not items:
             lines.append('—')
         for item in items:
+            if not isinstance(item, dict):
+                raise ValueError(f'Некорректный пункт в разделе «{heading}»')
             text = f"{_line(item['text'])} ⟨{references(item)}⟩"
             if key == 'tasks':
+                if any(item[field] is not None and not isinstance(item[field], str) for field in ('owner', 'due')):
+                    raise ValueError('Исполнитель и срок должны быть строкой или null.')
                 owner = _line(item['owner']) if item['owner'] else 'не указан'
                 due = _line(item['due']) if item['due'] else 'не указан'
                 lines.append(f'- [ ] {text}; Исполнитель: {owner}; Срок: {due}')
             else:
                 lines.append(f'- {text}')
-    if events := draft.get('followups'):
+    events = draft['followups']
+    if not isinstance(events, list):
+        raise ValueError('Некорректный раздел «Следующие встречи»')
+    if events:
         lines.extend(('', '## Следующие встречи'))
         for event in events:
             references(event)
@@ -219,6 +198,13 @@ def render_protocol(transcript: dict, draft: dict) -> str:
                 raise ValueError('У встречи должны быть корректные начало и конец с часовым поясом.')
             lines.append(f'Встреча: {start.isoformat()} | {end.isoformat()} | {_line(event["title"])}')
     return '\n'.join(lines) + '\n'
+
+
+def _render_draft(transcript: dict, draft: dict, source: str = 'meeting-Summary.txt') -> str:
+    text = render_protocol(transcript, draft)
+    if len(parse_protocol(text, source).mentions) != len(draft['tasks']):
+        raise ValueError('Поручения не читаются существующим форматом протоколов')
+    return text
 
 
 def finalize(folder: Path, *, ended_at: float | None = None,
@@ -247,13 +233,11 @@ def finalize(folder: Path, *, ended_at: float | None = None,
             else:
                 settings = service.settings.env()
                 with track(service, 'protocol', folder.name):
-                    if draft_builder is None and settings.get('MODEL_PROVIDER') in ('gigachat', 'compatible'):
+                    if draft_builder is None:
                         draft = builder(transcript, settings=settings)
                     else:
                         draft = builder(transcript)
-            text = render_protocol(transcript, draft)
-            if len(parse_protocol(text, str(destination)).mentions) != len(draft['tasks']):
-                raise ValueError('Поручения не читаются существующим форматом протоколов')
+            text = _render_draft(transcript, draft, str(destination))
             atomic_write(destination, text)
 
         if ended_at is not None:
@@ -273,6 +257,7 @@ def finalize(folder: Path, *, ended_at: float | None = None,
                 'ended_at': transcript.get('ended_at', datetime.now(UTC).isoformat()),
                 'recipients': meeting.get('recipients', []),
                 'demo': meeting.get('demo', False),
+                'leader_absent': meeting.get('leader_absent', False),
                 'protocol': text,
             }))
         return destination

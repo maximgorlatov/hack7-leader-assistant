@@ -52,7 +52,7 @@ def recognizer(monkeypatch):
     segments = [Segment(0, 0, .12, QUOTE), Segment(1, .12, .25, 'Зафиксировали.')]
     stub = Mock(return_value=segments)
     monkeypatch.setattr('assistant.recording_stt.deepgram', stub)
-    monkeypatch.setattr('assistant.meeting_protocol.draft_protocol', lambda transcript: PROTOCOL)
+    monkeypatch.setattr('assistant.meeting_protocol.draft_protocol', lambda transcript, **_: PROTOCOL)
     return stub
 
 

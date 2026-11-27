@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import date
@@ -306,13 +306,13 @@ class Registry:
                     notices.append(notice)
             return tuple(notices)
 
-    def remind(self, today: date) -> tuple[Notice, ...]:
+    def remind(self, today: date, *, skip: Collection[str] = ()) -> tuple[Notice, ...]:
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             notices = []
             for task in self.assignments(today):
                 due, _ = task.deadline
-                if not task.active or due is None:
+                if not task.active or due is None or task.id in skip:
                     continue
                 days = (due - today).days
                 if days < 0:

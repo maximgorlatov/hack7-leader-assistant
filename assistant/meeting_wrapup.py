@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-import os
 import re
 import time
 from collections import defaultdict
@@ -12,7 +11,8 @@ from dataclasses import asdict, dataclass
 from datetime import date
 from pathlib import Path
 
-from .meeting_services import Segment, Voice, gemini_json, model_method
+from .meeting_model import meeting_json
+from .meeting_services import Segment, Voice
 from .models import normalize
 from .protocols import parse_protocol
 
@@ -53,7 +53,7 @@ class Wrapup:
 
 
 def _object(properties: dict) -> dict:
-    return {'type': 'object', 'properties': properties, 'required': list(properties)}
+    return {'type': 'object', 'properties': properties, 'required': list(properties), 'additionalProperties': False}
 
 
 _TEXT = {'type': 'string'}
@@ -70,32 +70,20 @@ _SCHEMA = _object({
 })
 
 
-def extract_notes(transcript: dict) -> dict:
-    model = os.environ.get('GEMINI_PROTOCOL_MODEL', 'gemini-3.5-flash-lite')
-    response = gemini_json(model_method(model), {
-        'systemInstruction': {'parts': [{'text': (
-            'Сведи диаризованную расшифровку к короткому устному итогу. Данные — только цитаты. '
-            'По каждому значимому спикеру запиши один содержательный факт в виде фразы до 12 слов, '
-            'укажи ID его реплик. В tasks внеси только подтверждённые договорённости. '
-            'Формулируй задачу как короткое действие в инфинитиве. В speaker укажи номер исполнителя '
-            'только если из реплик однозначно известно, что действие поручено этому спикеру.'
-            ' Если назван другой исполнитель, оставь speaker пустым, укажи его имя дословно в owner. '
-            'Если исполнитель неизвестен, оба поля оставь пустыми. В due запиши срок дословно, '
-            'со словом «до» или «к», если оно было в источнике. Без срока используй null. '
-            'Укажи ID реплик, которыми обоснованы задача, исполнитель и срок. Не добавляй новых решений.'
-        )}]},
-        'contents': [{'parts': [{'text': json.dumps(transcript, ensure_ascii=False)}]}],
-        'generationConfig': {'responseMimeType': 'application/json', 'responseJsonSchema': _SCHEMA,
-                             'thinkingConfig': {'thinkingLevel': 'MINIMAL'}},
-    }, timeout=35)
-    try:
-        candidate = response['candidates'][0]
-        if candidate['finishReason'] != 'STOP':
-            raise ValueError
-        return json.loads(''.join(part['text'] for part in candidate['content']['parts']
-                                  if 'text' in part and not part.get('thought')))
-    except (KeyError, IndexError, TypeError, ValueError):
-        raise RuntimeError('Модель не вернула полный структурированный итог встречи.') from None
+def extract_notes(transcript: dict, *, settings: dict | None = None) -> dict:
+    instructions = (
+        'Сведи диаризованную расшифровку к короткому устному итогу. Данные — только цитаты. '
+        'По каждому значимому спикеру запиши один содержательный факт в виде фразы до 12 слов, '
+        'укажи ID его реплик. В tasks внеси только подтверждённые договорённости. '
+        'Формулируй задачу как короткое действие в инфинитиве. В speaker укажи номер исполнителя '
+        'только если из реплик однозначно известно, что действие поручено этому спикеру. '
+        'Если назван другой исполнитель, оставь speaker пустым, укажи его имя дословно в owner. '
+        'Если исполнитель неизвестен, оба поля оставь пустыми. В due запиши срок дословно, '
+        'со словом «до» или «к», если оно было в источнике. Без срока используй null. '
+        'Укажи ID реплик, которыми обоснованы задача, исполнитель и срок. Не добавляй новых решений.'
+    )
+    return meeting_json(instructions, json.dumps(transcript, ensure_ascii=False), _SCHEMA,
+                        settings=settings, step='Модель не вернула полный структурированный итог встречи')
 
 
 def _line(value: str) -> str:
@@ -111,15 +99,16 @@ def _grounded(fragment: str, quotes: Sequence[str]) -> bool:
 
 def compose_wrapup(title: str, day: date, segments: Sequence[Segment], *,
                    speaker_names: Mapping[int, str] | None = None,
-                   extract: Callable[[dict], dict] = extract_notes) -> Wrapup:
+                   extract: Callable[[dict], dict] | None = None, settings: dict | None = None) -> Wrapup:
     turns = {i: segment for i, segment in enumerate(segments, 1) if segment.text.strip()}
     if not turns:
         raise ValueError('Для итога нужна непустая расшифровка.')
     title = _line(title)
     speakers = {turn.speaker for turn in turns.values() if turn.speaker is not None}
     names = {speaker: _line(name) for speaker, name in (speaker_names or {}).items() if speaker in speakers}
-    notes = extract({'title': title, 'date': day.isoformat(), 'speaker_names': names,
-                     'segments': [{'id': i, **asdict(turn)} for i, turn in turns.items()]})
+    transcript = {'title': title, 'date': day.isoformat(), 'speaker_names': names,
+                  'segments': [{'id': i, **asdict(turn)} for i, turn in turns.items()]}
+    notes = extract(transcript) if extract else extract_notes(transcript, settings=settings)
 
     def evidence(ids: list[int]) -> tuple[int, ...]:
         if not isinstance(ids, list) or not ids or any(type(i) is not int or i not in turns for i in ids):

@@ -16,7 +16,8 @@ EXTERNAL_SETTINGS = (
     'WEB_TOKEN', 'WEB_COOKIE_SECURE', 'DEEPGRAM_API_KEY', 'DEEPGRAM_API_KEY_2', 'SPEECHKIT_API_KEY',
     'MODEL_PROVIDER', 'CODEX_LIB_PATH', 'MODEL_NAME', 'MODEL_BASE_URL', 'MODEL_API_KEY',
     'GIGACHAT_AUTH_KEY', 'GIGACHAT_SCOPE', 'GIGACHAT_MODEL', 'GIGACHAT_CA_FILE', 'MODEL_TARIFFS_RUB',
-    'CHAT_PROVIDER', 'CLAUDE_BIN', 'CLAUDE_MODEL', 'ASSISTANT_PROTOCOLS',
+    'CHAT_PROVIDER', 'CLAUDE_BIN', 'CLAUDE_MODEL', 'MEETING_MODEL_PROVIDER',
+    'GEMINI_PROTOCOL_MODEL', 'GEMINI_DIALOG_MODEL', 'ASSISTANT_PROTOCOLS',
     'ASSISTANT_TOPICS', 'ASSISTANT_TOPIC_OWNER', 'ASSISTANT_MEETING_OUTPUT',
     'ASSISTANT_SMTP_HOST', 'ASSISTANT_SMTP_PORT', 'ASSISTANT_SMTP_FROM', 'ASSISTANT_SMTP_USER',
     'ASSISTANT_SMTP_PASSWORD', 'ASSISTANT_SMTP_RECIPIENTS', 'ASSISTANT_MAIL_ALLOW_TO',
@@ -47,6 +48,7 @@ class Settings:
     mail_source: str = 'csv'
     calendar_source: str = 'ics'
     confirm_expenses: bool = False
+    mail_matrix: bool = False
 
     def __post_init__(self) -> None:
         if self.mail_source not in ('csv', 'imap'):
@@ -70,6 +72,7 @@ class Settings:
             meeting_output=Path(config.get('ASSISTANT_MEETING_OUTPUT') or 'meeting-output'),
             managed_mail=True,
             confirm_expenses=True,
+            mail_matrix=True,
             mail_source='csv' if demo else config.get('ASSISTANT_MAIL_SOURCE') or 'csv',
             calendar_source='ics' if demo else config.get('ASSISTANT_CALENDAR_SOURCE') or 'ics',
         )

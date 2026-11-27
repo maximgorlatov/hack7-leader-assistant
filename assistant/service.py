@@ -30,10 +30,12 @@ from .followup import Followup, FollowupNotice, response_deadline
 from .imap_mail import Cursor, ImapMailbox
 from .mail_cards import MailCard, MailResponse
 from .mail_groups import copies_label, mail_key
+from .mail_matrix import MatrixMark, Quadrant, classify_matrix, similarity_key
+from .meeting_assignments import ABSENT_SOURCE, FOLLOWUP_PREFIX, MeetingAssignments, personal_protocol
 from .memory import Memory, Source, protocol_sources
 from .metrics import closure_stats
 from .model_usage import report as model_usage_report, track
-from .models import Action, Email, Organization, Person, Proposal, category_key, normalize
+from .models import Action, Email, Organization, Person, Proposal, category_key, normalize, read_inbox
 from .morning import Event, MorningPlan, build_plan, day_label, parse_calendar
 from .profile_store import Profiles
 from .proactive import reply_draft, reply_key
@@ -119,6 +121,16 @@ CREATE TABLE IF NOT EXISTS mail_queue_order (
 CREATE TABLE IF NOT EXISTS mail_flow_sessions (
     target TEXT PRIMARY KEY, payload TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS mail_matrix_items (
+    item INTEGER PRIMARY KEY, policy TEXT NOT NULL,
+    quadrant INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '', question TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS mail_matrix_corrections (
+    signature TEXT PRIMARY KEY, quadrant INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mail_matrix_demo (
+    item INTEGER PRIMARY KEY, as_of TEXT NOT NULL, cycle INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS meeting_requests (
     key TEXT PRIMARY KEY, text TEXT NOT NULL, answer TEXT NOT NULL,
     notice TEXT NOT NULL, needs_decision INTEGER NOT NULL
@@ -152,8 +164,8 @@ def _email(row: sqlite3.Row) -> Email:
     return Email.from_row(json.loads(row['payload']))
 
 
-def _decision(row: sqlite3.Row) -> Decision:
-    data = json.loads(row['decision'])
+def _decision(row: sqlite3.Row, field: str = 'decision') -> Decision:
+    data = json.loads(row[field])
     data['action'] = Action(data['action'])
     if data['assignee']:
         data['assignee'] = Person(**data['assignee'])
@@ -182,6 +194,7 @@ class Draft:
     body: str
     revision: int
     status: str
+    leader_absent: bool = False
 
 
 @dataclass(frozen=True)
@@ -201,7 +214,8 @@ class Service:
         settings = settings.active()
         self.settings = settings
         profile = Profiles(settings).get(checked_id(profile_id))
-        self.profile = replace(profile, require_expense_confirmation=True) if settings.confirm_expenses else profile
+        self.profile = (replace(profile, require_expense_confirmation=True)
+                        if settings.confirm_expenses or settings.mail_matrix else profile)
         self.dataset = settings.data_for(profile_id)
         self.directory = settings.state / profile_id
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -295,6 +309,9 @@ class Service:
                     report = execution[0] if not automatic or execution[1] == resolution else None
                 else:
                     group = self._same_mail(db, email)
+                    mark = self._matrix_mark(db, group[0]['id']) if group and self.settings.mail_matrix else None
+                    if automatic and mark and mark.question:
+                        return None
                     triage = self._triage(db)
                     copies = [email, *(_email(row) for row in group)]
                     if any(row['resolution'] or db.execute(
@@ -398,7 +415,8 @@ class Service:
                 tracker = self._followup(db)
                 tracker.tick()
                 notices = tracker.pending()
-                reminders = [notice for notice in notices if notice.kind == 'reminder']
+                reminders = [notice for notice in notices if notice.kind == 'reminder'
+                             and not notice.task_id.startswith(FOLLOWUP_PREFIX)]
                 if self.settings.managed_mail and reminders:
                     organization = self.organization()
                     for notice in reminders:
@@ -639,6 +657,11 @@ class Service:
             proposal = self._mail_proposal(db, row['id'])
             sent = not include_sent and self._telegram_sent(db, f'mail:{row["id"]}')
             card = (row['id'], email, decision, len(group), proposal)
+            mark = self._matrix_mark(db, row['id']) if self.settings.mail_matrix else None
+            if mark and mark.question:
+                if not sent:
+                    actions.append(card)
+                continue
             if proposal:
                 proposal = self._remembered_mail_proposal(db, email, proposal)
                 trust = autonomy.status(proposal.key)
@@ -710,6 +733,7 @@ class Service:
             for notice_id, in db.execute('SELECT rowid FROM assignment_outbox WHERE profile_id=? AND task_id=?',
                                          (self.profile.id, task_id)):
                 tracker.stop(f'notice:{notice_id}')
+            MeetingAssignments(self).stop_for_registry(db, tracker, task_id)
         return 'Поручение закрыто.'
 
     def act_on_overdue(self, task_id: str, operation: str, new_due: str = '', *, active=False) -> str:
@@ -814,13 +838,158 @@ class Service:
                             db.execute('UPDATE artifacts SET subject=?, content=? WHERE key=?',
                                        (subject, message.as_bytes(), key))
 
+    @staticmethod
+    def _matrix_mark(db: sqlite3.Connection, item: int) -> MatrixMark | None:
+        row = db.execute('SELECT quadrant, reason, question FROM mail_matrix_items WHERE item=?', (item,)).fetchone()
+        return MatrixMark(Quadrant(row[0]), row[1], row[2]) if row and row[0] else None
+
+    @staticmethod
+    def _matrix_signature(email: Email) -> str:
+        return _json(similarity_key(email))
+
+    def _save_matrix_policy(self, db: sqlite3.Connection, item: int, decision: Decision) -> None:
+        db.execute('INSERT INTO mail_matrix_items (item, policy) VALUES (?, ?) '
+                   'ON CONFLICT(item) DO UPDATE SET policy=excluded.policy', (item, _json(asdict(decision))))
+
+    def _matrix_routine(self, db, triage, group, email, policy) -> bool:
+        if policy.action in (Action.DIGEST, Action.IGNORE):
+            return True
+        proposal = self._propose_mail(email, policy)
+        if not proposal or policy.source != 'rule':
+            return False
+        trust = self._autonomy(db).status(proposal.key)
+        if not trust.enabled or trust.review_required:
+            return False
+        key = f'mail:{group[0]["id"]}'
+        if policy.action == Action.DELEGATE:
+            if normalize(triage.organization.role_of(policy.assignee, self.profile.id)) not in INTERNAL_ROLES:
+                return False
+            self._queue_triage(db, key, email, policy)
+        elif all(allowed(triage, _email(row), proposal) for row in group):
+            self._queue_reply(db, key, 'matrix_reply', email, f'Re: {email.subject}', proposal.text, self.clock())
+        else:
+            return False
+        return True
+
+    def _apply_mail_matrix(self, db: sqlite3.Connection) -> None:
+        triage = self._triage(db)
+        saved = {row['item']: row for row in db.execute('SELECT * FROM mail_matrix_items')}
+        learned = dict(db.execute('SELECT signature, quadrant FROM mail_matrix_corrections'))
+        demo = dict(db.execute('SELECT item, as_of FROM mail_matrix_demo'))
+        today = self.today()
+        for group in self._mail_groups(db).values():
+            first = group[0]
+            item = first['id']
+            if demo and item not in demo:
+                continue
+            if first['resolution'] and item in saved and saved[item]['quadrant']:
+                mark = saved[item]
+                db.executemany('UPDATE mail_matrix_items SET quadrant=?, reason=?, question=? WHERE item=? AND quadrant=0',
+                               ((mark['quadrant'], mark['reason'], mark['question'], row['id']) for row in group[1:]))
+                continue
+            mails = [_email(row) for row in group]
+            email = mails[0]
+            policies = []
+            for row, mail in zip(group, mails, strict=True):
+                stored = saved.get(row['id'])
+                policy = _decision(stored, 'policy') if stored else triage.classify(mail)
+                if not stored:
+                    self._save_matrix_policy(db, row['id'], policy)
+                role = triage.organization.sender_role(mail, self.profile.id)
+                if approval := triage._needs_approval(mail, role):
+                    policy = Decision(Action.ASK, approval, 'mandatory')
+                policies.append(policy)
+            policy = max(policies, key=_decision_priority)
+            correction = learned.get(self._matrix_signature(email))
+            received = max(mails, key=lambda mail: mail.received.replace(
+                tzinfo=mail.received.tzinfo or self.profile.timezone))
+            classification_day = date.fromisoformat(demo[item]) if demo else today
+            mark = classify_matrix(received, policy, triage, classification_day,
+                                   Quadrant(correction) if correction else None)
+            decision, resolution = policy, first['resolution']
+            if resolution and mark.question:
+                mark = replace(mark, question='')
+            if not resolution:
+                card_open = db.execute('SELECT 1 FROM mail_card_responses WHERE item=?', (item,)).fetchone()
+                if card_open and (mark.question or mark.quadrant >= Quadrant.ROUTINE):
+                    mark = MatrixMark(Quadrant.STRATEGIC, 'Карточка уже открыта руководителем.')
+                if mark.question or mark.quadrant <= Quadrant.CRITICAL:
+                    decision = replace(policy, action=Action.ASK)
+                elif mark.quadrant == Quadrant.DIGEST:
+                    action = Action.IGNORE if policy.action == Action.IGNORE else Action.DIGEST
+                    decision, resolution = replace(policy, action=action), 'matrix_digest'
+                elif self._matrix_routine(db, triage, group, email, policy):
+                    resolution = 'matrix_routine'
+                else:
+                    mark = MatrixMark(Quadrant.CRITICAL, f'{mark.reason} Требуется решение по действию.')
+                    decision = replace(policy, action=Action.ASK)
+                payload = _json(asdict(decision))
+                db.executemany('UPDATE mail_items SET decision=?, resolution=? WHERE id=?',
+                               ((payload, resolution, row['id']) for row in group))
+                if decision.action == Action.ASK and (proposal := self._propose_mail(email, policy)):
+                    db.execute('INSERT OR IGNORE INTO managed_mail_proposals VALUES (?, ?)',
+                               (item, _json(asdict(proposal))))
+                elif resolution or policy.source == 'mandatory':
+                    db.execute('DELETE FROM managed_mail_proposals WHERE item=?', (item,))
+            db.executemany('UPDATE mail_matrix_items SET quadrant=?, reason=?, question=? WHERE item=?',
+                           ((mark.quadrant, mark.reason, mark.question, row['id']) for row in group))
+
+    def _correct_mail_matrix(self, db: sqlite3.Connection, item: int, quadrant: Quadrant) -> None:
+        row = db.execute('SELECT * FROM mail_items WHERE id=? AND resolution IS NULL', (item,)).fetchone()
+        mark = self._matrix_mark(db, item)
+        if row is None or not mark or not mark.question:
+            raise ValueError('Вопрос о квадранте уже закрыт.')
+        email = _email(row)
+        db.execute('INSERT INTO mail_matrix_corrections VALUES (?, ?) '
+                   'ON CONFLICT(signature) DO UPDATE SET quadrant=excluded.quadrant',
+                   (self._matrix_signature(email), quadrant))
+        Corrections(db).remember_mail(self.profile.id, email, f'Квадрант почты: {quadrant.value}')
+        self._event(db, 'correction', f'Уточнён квадрант · {email.subject}')
+        self._apply_mail_matrix(db)
+
+    def reset_demo_mail(self) -> int:
+        if not (self.settings.demo and self.settings.mail_matrix and self.profile.id == self.settings.dataset_profile):
+            raise ValueError('Сброс доступен в демо-профиле с матрицей почты.')
+        emails = read_inbox(self.dataset / 'inbox.csv')
+        if not emails:
+            raise ValueError('В исходном наборе нет писем.')
+        through = max(email.received.replace(tzinfo=email.received.tzinfo or self.profile.timezone) for email in emails)
+        self.ingest(through, emails=emails, reset_matrix_demo=True)
+        return len(emails)
+
+    def _replace_demo_batch(self, db, pending, day: date) -> int:
+        cycle = db.execute('SELECT coalesce(max(cycle), 0) + 1 FROM mail_matrix_demo').fetchone()[0]
+        db.execute('DELETE FROM mail_matrix_demo')
+        count = 0
+        for group in pending.values():
+            for email, received_day, policy in group:
+                item = db.execute(
+                    'INSERT INTO mail_items (source_id, received_day, payload, decision, first_action) '
+                    'VALUES (?, ?, ?, ?, ?) ON CONFLICT(source_id) DO UPDATE SET received_day=excluded.received_day, '
+                    'payload=excluded.payload, decision=excluded.decision, first_action=excluded.first_action, '
+                    'resolution=NULL RETURNING id',
+                    (email.id, received_day.isoformat(), _json(asdict(email)), _json(asdict(policy)), policy.action),
+                ).fetchone()[0]
+                for table in ('managed_mail_proposals', 'mail_card_responses', 'mail_queue_order', 'mail_matrix_items'):
+                    db.execute(f'DELETE FROM {table} WHERE item=?', (item,))
+                db.execute('DELETE FROM telegram_deliveries WHERE key=?', (f'mail:{item}',))
+                db.execute('DELETE FROM mail_matrix_corrections WHERE signature=?', (self._matrix_signature(email),))
+                db.execute('INSERT INTO mail_matrix_demo VALUES (?, ?, ?)', (item, day.isoformat(), cycle))
+                self._save_matrix_policy(db, item, policy)
+                count += 1
+        return count
+
     def ingest(self, through: datetime | None = None, *, emails: list[Email] | None = None,
-               reserve_telegram: bool = False, demo_proposals: dict[str, MailDecision] | None = None) -> int:
-        if (reserve_telegram or demo_proposals) and (not self.settings.demo or emails is None):
+               reserve_telegram: bool = False, demo_proposals: dict[str, MailDecision] | None = None,
+               reset_matrix_demo: bool = False) -> int:
+        if (reserve_telegram or demo_proposals or reset_matrix_demo) and (not self.settings.demo or emails is None):
             raise ValueError('Резервирование карточек доступно только для выбранных писем демо.')
         cutoff = through or self.clock()
         inserted = 0
         with self.database() as db:
+            if (emails is None and self.settings.demo and self.settings.mail_matrix
+                    and db.execute('SELECT 1 FROM mail_matrix_demo LIMIT 1').fetchone()):
+                return 0
             mailbox = self._mailbox() if emails is None else None
             if mailbox:
                 prior = db.execute('SELECT validity, uid, since FROM imap_cursors WHERE mailbox=?',
@@ -829,7 +998,7 @@ class Service:
                 emails, checkpoint = mailbox.poll(cursor, self.clock(), cutoff)
             snapshot = self.dataset_view() if emails is None else None
             entries = snapshot.inbox() if snapshot is not None else emails
-            known = {row[0] for row in db.execute('SELECT source_id FROM mail_items')}
+            known = set() if reset_matrix_demo else {row[0] for row in db.execute('SELECT source_id FROM mail_items')}
             triage = self._triage(db, with_provider=True)
             pending = {}
             for email in entries:
@@ -844,6 +1013,9 @@ class Service:
                     pending.setdefault(mail_key(email), []).append((email, received.date(), decision))
             with db:
                 db.execute('BEGIN IMMEDIATE')
+                if reset_matrix_demo:
+                    inserted = self._replace_demo_batch(db, pending, cutoff.astimezone(self.profile.timezone).date())
+                    pending.clear()
                 if snapshot is not None and snapshot.is_snapshot:
                     by_id = {email.id: email for email in entries}
                     for row in db.execute('SELECT * FROM mail_items').fetchall():
@@ -869,7 +1041,9 @@ class Service:
                     if previous:
                         old = max(previous, key=lambda row: _decision_priority(_decision(row)))
                         prior = _decision(finished if finished is not None else old)
-                        if (finished is not None and finished['resolution'] in ('corrected', 'autonomous')
+                        if (finished is not None and finished['resolution'] in (
+                            'corrected', 'autonomous', 'matrix_routine', 'matrix_digest',
+                        )
                                 and chosen.source == 'mandatory'):
                             finished = None
                             upgraded = True
@@ -877,7 +1051,8 @@ class Service:
                             chosen = prior
                         else:
                             upgraded = True
-                    proposal = self._propose_mail(email, chosen) if self.settings.managed_mail else None
+                    proposal = (self._propose_mail(email, chosen)
+                                if self.settings.managed_mail and not self.settings.mail_matrix else None)
                     if proposal is not None:
                         chosen = replace(chosen, action=Action.ASK)
                     payload = _json(asdict(chosen))
@@ -888,7 +1063,8 @@ class Service:
                                        ((row['id'],) for row in previous))
                         db.execute('DELETE FROM telegram_deliveries WHERE key=?', (f'mail:{previous[0]["id"]}',))
                     resolution = finished['resolution'] if finished is not None else None
-                    execution = autonomy.execution(mail_decision_id(email)) if resolution is None else None
+                    execution = (autonomy.execution(mail_decision_id(email))
+                                 if resolution is None and not self.settings.mail_matrix else None)
                     if execution is not None and (chosen.source != 'mandatory' or execution[1] == 'approved_proposal'):
                         resolution = execution[1]
                     proposal_saved = bool(previous)
@@ -902,13 +1078,17 @@ class Service:
                         )
                         if cursor.rowcount:
                             inserted += 1
-                            if not previous and resolution is None:
+                            if self.settings.mail_matrix:
+                                self._save_matrix_policy(db, cursor.lastrowid, original)
+                            elif not previous and resolution is None:
                                 if proposal is not None and not proposal_saved:
                                     db.execute('INSERT INTO managed_mail_proposals VALUES (?, ?)',
                                                (cursor.lastrowid, _json(asdict(proposal))))
                                     proposal_saved = True
                                 elif proposal is None and new.id == email.id:
                                     self._queue_triage(db, f'mail:{cursor.lastrowid}', email, chosen)
+                if self.settings.mail_matrix:
+                    self._apply_mail_matrix(db)
                 self._sync_mail_copies(db)
                 if reserve_telegram or demo_proposals:
                     groups = self._mail_groups(db)
@@ -941,7 +1121,7 @@ class Service:
                 if inserted:
                     self._event(db, 'mail_processed', f'Письма разобраны · {inserted}')
             materialize(db, self.directory)
-        if self.settings.managed_mail:
+        if self.settings.managed_mail and not reset_matrix_demo:
             self._process_managed_mail()
         return inserted
 
@@ -953,8 +1133,12 @@ class Service:
         with self.registry() as registry:
             tasks = registry.assignments(today)
         with self.database() as db:
-            rows = db.execute('SELECT * FROM mail_items WHERE resolution IS NULL ORDER BY id').fetchall()
-            plan = self._build_plan(today, db, [(_email(row), _decision(row)) for row in rows], tasks)
+            rows = db.execute("SELECT * FROM mail_items WHERE resolution IS NULL "
+                              "OR resolution IN ('matrix_digest', 'matrix_reviewed_digest') "
+                              'ORDER BY id').fetchall()
+            mail = [(_email(row), replace(_decision(row), action=Action.DIGEST)
+                     if row['resolution'] == 'matrix_reviewed_digest' else _decision(row)) for row in rows]
+            plan = self._build_plan(today, db, mail, tasks)
             ids = {row['source_id']: row['id'] for row in rows}
         return plan, ids
 
@@ -1283,9 +1467,14 @@ class Service:
 
     def _mail_row(self, db: sqlite3.Connection, item: int) -> sqlite3.Row:
         row = db.execute('SELECT * FROM mail_items WHERE id=?', (item,)).fetchone()
-        if (row is None or _decision(row).action != Action.ASK
-                or any(entry['resolution'] for entry in self._same_mail(db, _email(row)))):
+        if row is None or _decision(row).action != Action.ASK:
             raise ValueError('Решение уже принято или письмо недоступно.')
+        group = self._same_mail(db, _email(row))
+        if any(entry['resolution'] for entry in group):
+            raise ValueError('Решение уже принято или письмо недоступно.')
+        mark = self._matrix_mark(db, group[0]['id']) if self.settings.mail_matrix else None
+        if mark and mark.question:
+            raise ValueError('Сначала уточните квадрант письма.')
         return row
 
     def _same_mail(self, db: sqlite3.Connection, email: Email) -> list[sqlite3.Row]:
@@ -1341,7 +1530,14 @@ class Service:
         triage = self._triage(db)
         review = (trust.enabled and trust.review_required
                   and all(allowed(triage, _email(copy), proposal) for copy in group))
-        return MailCard(item, email, decision, len(group), proposal, response, review)
+        preferred, cycle = False, 0
+        if self.settings.mail_matrix:
+            policy = db.execute('SELECT policy FROM mail_matrix_items WHERE item=?', (item,)).fetchone()
+            preferred = bool(policy and _decision(policy, 'policy').action in (Action.DIGEST, Action.IGNORE)
+                             and decision.source != 'mandatory')
+            demo = db.execute('SELECT cycle FROM mail_matrix_demo WHERE item=?', (item,)).fetchone()
+            cycle = demo[0] if demo else 0
+        return MailCard(item, email, decision, len(group), proposal, response, review, preferred, cycle)
 
     def mail_card(self, item: int) -> MailCard:
         with self.database() as db, db:
@@ -1431,7 +1627,7 @@ class Service:
             if skip:
                 if managed:
                     self._record_proposal_feedback(db, email, card.proposal, Feedback.CANCELLED)
-                resolution = 'reject'
+                resolution = 'matrix_reviewed_digest' if card.digest_preferred and not response.edited else 'reject'
             else:
                 if response.revision == 1:
                     self._record_proposal_feedback(db, email, card.proposal, Feedback.CONFIRMED)
@@ -1586,16 +1782,18 @@ class Service:
         return rule
 
     def stage_protocol(self, source: str, body: str, ended_at: datetime, recipients: tuple[str, ...], *,
-                       announced: bool = False) -> Draft:
+                       announced: bool = False, leader_absent: bool = False) -> Draft:
         if not source.strip():
             raise ValueError('Укажите идентификатор встречи.')
+        if leader_absent:
+            source = ABSENT_SOURCE + source
         if ended_at.tzinfo is None:
             ended_at = ended_at.replace(tzinfo=self.profile.timezone)
         if ended_at > self.clock():
             raise ValueError('Укажите фактическое время окончания встречи, не в будущем.')
         if not body.strip() or len(body) > 100_000:
             raise ValueError('Текст протокола должен содержать от 1 до 100 000 символов.')
-        if (not recipients and not source.startswith(RECORDING_SOURCE_PREFIX)
+        if (not recipients and not source.startswith((WRAPUP_SOURCE_PREFIX, ABSENT_SOURCE))
                 or any(not ADDRESS.fullmatch(address) for address in recipients)):
             raise ValueError('Укажите адреса участников встречи.')
         with self.database() as db, db:
@@ -1603,6 +1801,8 @@ class Service:
             existing = db.execute('SELECT * FROM drafts WHERE source=?', (source,)).fetchone()
             if existing:
                 return self._draft(existing)
+            if source.startswith(ABSENT_SOURCE):
+                body = personal_protocol(body, self.profile.name)
             body = apply_rules(body.strip(), Corrections(db).protocol_rules(self.profile.id)).strip()
             self._check_protocol(body)
             ended = ended_at.astimezone(UTC)
@@ -1615,7 +1815,7 @@ class Service:
             )
             elapsed = (ready - ended).total_seconds()
             self._event(db, 'protocol_ready', f'Протокол готов за {elapsed:.1f} с')
-            return Draft(cursor.lastrowid, body, 1, 'draft')
+            return Draft(cursor.lastrowid, body, 1, 'draft', source.startswith(ABSENT_SOURCE))
 
     def recording_draft(self, recording_id: str) -> Draft | None:
         with self.database() as db:
@@ -1637,10 +1837,11 @@ class Service:
             LOG.warning('Не сохранена копия утверждённого протокола %s (%s)', recording_id, type(exc).__name__)
 
     def stage_meeting_wrapup(self, meeting_id: str, wrapup: Wrapup, ended_at: datetime,
-                             recipients: tuple[str, ...]) -> Draft:
+                             recipients: tuple[str, ...], *, leader_absent: bool = False) -> Draft:
         if not meeting_id.strip():
             raise ValueError('Укажите идентификатор встречи.')
-        return self.stage_protocol(f'{WRAPUP_SOURCE_PREFIX}{meeting_id}', wrapup.protocol, ended_at, recipients)
+        return self.stage_protocol(f'{WRAPUP_SOURCE_PREFIX}{meeting_id}', wrapup.protocol, ended_at, recipients,
+                                   leader_absent=leader_absent)
 
     def import_meeting_outbox(self, root: Path) -> None:
         if not root.is_dir():
@@ -1655,10 +1856,11 @@ class Service:
                 data = json.loads(request.read_text(encoding='utf-8'))
                 if data['type'] != 'protocol.approval_requested' or data['profile_id'] != self.profile.id:
                     continue
-                if data.get('demo', False) != self.settings.demo or not data.get('recipients'):
+                absent = data.get('leader_absent') is True
+                if data.get('demo', False) != self.settings.demo or (absent and ABSENT_SOURCE + source in imported):
                     continue
-                self.stage_protocol(source, data['protocol'],
-                                    datetime.fromisoformat(data['ended_at']), tuple(data['recipients']))
+                self.stage_protocol(source, data['protocol'], datetime.fromisoformat(data['ended_at']),
+                                    tuple(data.get('recipients', ())), leader_absent=absent)
             except (ValueError, KeyError, TypeError, OSError):
                 # One malformed recording request must not hold up the others.
                 continue
@@ -1740,7 +1942,8 @@ class Service:
 
     @staticmethod
     def _draft(row: sqlite3.Row) -> Draft:
-        return Draft(row['id'], row['body'], row['revision'], row['status'])
+        return Draft(row['id'], row['body'], row['revision'], row['status'],
+                     row['source'].startswith(ABSENT_SOURCE))
 
     def _draft_row(self, db: sqlite3.Connection, item: int, revision: int | None = None) -> sqlite3.Row:
         row = db.execute('SELECT * FROM drafts WHERE id=?', (item,)).fetchone()
@@ -1778,7 +1981,7 @@ class Service:
         messages = []
         for _, before, after in rules:
             messages.append(f'«{before}» → «{after}»' if after else f'удалять строку «{before}»')
-        return Draft(item, body, revision + 1, 'draft'), '\n'.join(messages)
+        return Draft(item, body, revision + 1, 'draft', row['source'].startswith(ABSENT_SOURCE)), '\n'.join(messages)
 
     def _sync_notices(self, db: sqlite3.Connection) -> None:
         organization = self.organization()
@@ -1807,6 +2010,11 @@ class Service:
                 db.execute('BEGIN IMMEDIATE')
                 row = self._draft_row(db, item, revision)
                 already_approved = row['status'] == 'approved'
+                if row['source'].startswith(ABSENT_SOURCE):
+                    if not already_approved:
+                        db.execute("UPDATE drafts SET status='approved', approved_day=? WHERE id=?",
+                                   (self.today().isoformat(), item))
+                    return 'Протокол утверждён. Для отправки поручений нажмите «Раздать поручения».'
                 events = followups(row['body'], self.profile)
                 if not already_approved:
                     self._validate_protocol_events(db, row['body'])
@@ -1871,7 +2079,8 @@ class Service:
 
     def remind(self, today: date | None = None) -> int:
         with self.registry() as registry:
-            count = len(registry.remind(today or self.today()))
+            skip = MeetingAssignments(self).registry_tasks(registry.db)
+            count = len(registry.remind(today or self.today(), skip=skip))
         with self.database() as db:
             with db:
                 db.execute('BEGIN IMMEDIATE')
@@ -1975,7 +2184,8 @@ def main() -> None:
     stage.add_argument('file', type=Path)
     stage.add_argument('--meeting-id', required=True)
     stage.add_argument('--ended-at', type=datetime.fromisoformat, required=True)
-    stage.add_argument('--recipient', action='append', required=True)
+    stage.add_argument('--recipient', action='append', default=[])
+    stage.add_argument('--leader-absent', action='store_true')
     close = commands.add_parser('close')
     close.add_argument('task_id')
     args = parser.parse_args()
@@ -1988,7 +2198,7 @@ def main() -> None:
                 print(f'Уведомлений · {service.remind()}')
             case 'stage-protocol':
                 draft = service.stage_protocol(args.meeting_id, args.file.read_text(encoding='utf-8-sig'),
-                                               args.ended_at, tuple(args.recipient))
+                                               args.ended_at, tuple(args.recipient), leader_absent=args.leader_absent)
                 print(f'Протокол #{draft.id} · {draft.status}')
             case 'close':
                 with service.registry() as registry:
