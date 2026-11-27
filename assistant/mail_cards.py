@@ -238,8 +238,13 @@ def render_mail_card(card: MailCard, organization: Organization, timezone: tzinf
         else:
             rows.append([button('Поправить', 'edit'), button('Отмена', 'back')])
     else:
-        if prefer_digest:
+        if prefer_digest and not (response.text and ADDRESS.fullmatch(mail.reply_address)):
             rows.append([button('В сводку', 'reject'), button('✏️ Поправить', 'edit')])
+        elif prefer_digest:
+            # Ответ уже написан: главная кнопка — отправить его, сводка — запасной вариант.
+            rows.append([button('Сохранить черновик' if draft else '✅ Отправить', 'approve'),
+                         button('✏️ Поправить', 'edit')])
+            rows.append([button('В сводку', 'reject')])
         elif person or ADDRESS.fullmatch(mail.reply_address):
             rows.append([button('✅ Утвердить и поручить' if person else 'Сохранить черновик' if draft else '✅ Отправить', 'approve'),
                          button('✏️ Поправить', 'edit')])

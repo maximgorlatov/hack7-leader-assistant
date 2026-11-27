@@ -24,7 +24,9 @@ from .calendar_protection import (CalendarBlock, ONE_ON_ONE, SlotConflict, emplo
                                   overlaps, propose, protected_kind, week_bounds)
 from .corrections import Corrections
 from .demo_data import DemoData
-from .delivery import ADDRESS, SCHEMA as ARTIFACTS, MailTransport, materialize, queue_event, queue_mail
+from .delivery import (ADDRESS, SCHEMA as ARTIFACTS, MailTransport, demo_mail_routing, materialize, queue_event,
+                       queue_mail, seeded_reply)
+from .demo_delivery import flush_invites
 from .embeddings import HashEmbeddings
 from .followup import Followup, FollowupNotice, response_deadline
 from .imap_mail import Cursor, ImapMailbox
@@ -470,7 +472,29 @@ class Service:
     def mail_transport(self) -> MailTransport | None:
         if self.profile.id != self.settings.dataset_profile:
             return None
-        return MailTransport.from_config(self.settings.env(), mailbox=self._mailbox())
+        return MailTransport.from_config(self.settings.env(), mailbox=self._mailbox(), demo=self.settings.demo)
+
+    def demo_mail_enabled(self) -> bool:
+        return (self.settings.demo and self.profile.id == self.settings.dataset_profile
+                and demo_mail_routing(self.settings.env()))
+
+    def flush_demo_mail(self) -> None:
+        if self.demo_mail_enabled():
+            try:
+                if transport := self.mail_transport():
+                    self.flush_mail(transport)
+            except (OSError, ValueError) as exc:
+                LOG.warning('Отправка демо-почты из очереди: %s', type(exc).__name__)
+
+    def _invite_config(self) -> dict:
+        if self.settings.demo and self.profile.id == self.settings.dataset_profile:
+            config = self.settings.env()
+            if config.get('ASSISTANT_INVITE_FROM'):
+                return config
+        return {}
+
+    def demo_invites_enabled(self) -> bool:
+        return bool(self._invite_config())
 
     def _calendar(self) -> CalDAVCalendar | None:
         if (not self.settings.demo and self.settings.calendar_source == 'caldav'
@@ -482,6 +506,12 @@ class Service:
         if calendar := self._calendar():
             with self.database() as db:
                 calendar.flush(db)
+        if config := self._invite_config():
+            try:
+                with self.database() as db:
+                    flush_invites(db, config)
+            except (OSError, ValueError) as exc:
+                raise CalendarError('Приглашения остались в календарной очереди.') from exc
 
     def _reply_is_draft(self, email: Email, cc: tuple[str, ...] = ()) -> bool:
         if not email.imap:
@@ -492,14 +522,21 @@ class Service:
     def _queue_reply(self, db: sqlite3.Connection, key: str, kind: str, email: Email,
                      subject: str, text: str, now: datetime, *, cc: tuple[str, ...] = ()) -> bool:
         options = {'cc': cc} if cc else {}
-        draft = False
+        draft, seed = False, None
         if email.imap:
             draft = self._reply_is_draft(email, cc)
             subject = email.subject.strip() or 'Без темы'
             if not subject.casefold().startswith('re:'):
                 subject = f'Re: {subject}'
             options.update(in_reply_to=email.message_id, references=email.references, draft=draft)
-        queue_mail(db, key, kind, (email.reply_address,), subject, text, now, **options)
+        elif (self.settings.demo and self.profile.id == self.settings.dataset_profile
+              and self.settings.env().get('ASSISTANT_SEED_TO')):
+            seed = seeded_reply(email.id)
+            if seed:
+                options.update(in_reply_to=seed[1])
+        queued = queue_mail(db, key, kind, (email.reply_address,), subject, text, now, **options)
+        if queued and seed:
+            db.execute('INSERT INTO smtp_seed_replies VALUES (?, ?)', (key, seed[0]))
         db.execute('INSERT OR IGNORE INTO mail_reply_artifacts VALUES (?, ?)', (email.id, key))
         return draft
 
@@ -851,6 +888,13 @@ class Service:
         db.execute('INSERT INTO mail_matrix_items (item, policy) VALUES (?, ?) '
                    'ON CONFLICT(item) DO UPDATE SET policy=excluded.policy', (item, _json(asdict(decision))))
 
+    def _seed_quadrants(self) -> dict[str, int]:
+        # Демо с живым ящиком: квадрант засеянных писем задан сценарием ролика.
+        path = Path('.runtime/seed_quadrants.json')
+        if not (self.settings.demo and self.settings.env().get('ASSISTANT_SEED_TO') and path.is_file()):
+            return {}
+        return {key: int(value) for key, value in json.loads(path.read_text(encoding='utf-8')).items()}
+
     def _matrix_routine(self, db, triage, group, email, policy) -> bool:
         if policy.action in (Action.DIGEST, Action.IGNORE):
             return True
@@ -901,6 +945,8 @@ class Service:
                 policies.append(policy)
             policy = max(policies, key=_decision_priority)
             correction = learned.get(self._matrix_signature(email))
+            if forced := self._seed_quadrants().get(first['source_id']):
+                correction = forced
             received = max(mails, key=lambda mail: mail.received.replace(
                 tzinfo=mail.received.tzinfo or self.profile.timezone))
             classification_day = date.fromisoformat(demo[item]) if demo else today
@@ -951,6 +997,11 @@ class Service:
         if not (self.settings.demo and self.settings.mail_matrix and self.profile.id == self.settings.dataset_profile):
             raise ValueError('Сброс доступен в демо-профиле с матрицей почты.')
         emails = read_inbox(self.dataset / 'inbox.csv')
+        seeded = Path('.runtime/seed_mail.json')
+        if self.settings.env().get('ASSISTANT_SEED_TO') and seeded.is_file():
+            # Демо с живым ящиком: табло показывает ровно те письма, что засеяны во входящие Ивана.
+            ids = set(json.loads(seeded.read_text(encoding='utf-8')))
+            emails = [email for email in emails if email.id in ids] or emails
         if not emails:
             raise ValueError('В исходном наборе нет писем.')
         through = max(email.received.replace(tzinfo=email.received.tzinfo or self.profile.timezone) for email in emails)
@@ -1637,6 +1688,8 @@ class Service:
                         record_expense(db, self.profile.id, email, card.proposal.amount_kopecks,
                                        self.profile.expense_limit_rub)
                 queue_key = f'approved-proposal:{mail_decision_id(email)}:1'
+                if card.cycle and self.demo_mail_enabled():
+                    queue_key += f':demo:{card.cycle}'
                 if response.assignee:
                     person = self._assignee(db, response.assignee)
                     queue_mail(db, queue_key, 'approved_assignment', (f'{person.id}@company.example',),
@@ -2039,9 +2092,10 @@ class Service:
                     if recipients:
                         queue_mail(db, f'protocol:{item}', 'protocol', recipients,
                                    f'Протокол · {protocol.title}', row['body'], self.clock())
+                    invite = bool(events) and self.demo_invites_enabled()
                     for index, (start, end, title) in enumerate(events):
                         queue_event(db, f'protocol:{item}:event:{index}', title, start, end,
-                                    self.clock(), 'followup', recipients)
+                                    self.clock(), 'followup', recipients, invite=invite)
                     self._sync_notices(db)
                     if wrapup:
                         titles = {assignment.id: assignment.title for assignment in registry.assignments()}

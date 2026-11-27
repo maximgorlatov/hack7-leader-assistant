@@ -500,13 +500,13 @@ def _matrix_board(service: Service, state, summary) -> tuple[str, list[list[Inli
     heading = (f'Из {count} непрочитанных · разобрано вами {reviewed}' if reviewed else f'{count} непрочитанных')
     text = (f'<b>{heading}</b>\n'
             f'Важное · не срочное {counts[1]}  |  Важное · срочное {counts[2]}\n'
-            f'Само разобрал {counts[3]}  |  В сводку {counts[4]}\n'
-            f'Вопросов ко мне {counts[QUESTIONS]}')
+            f'Не важное · срочное {counts[3]}  |  Не важное · не срочное {counts[4]} (сам разобрал)'
+            + (f'\nВопросов ко мне {counts[QUESTIONS]}' if counts[QUESTIONS] else ''))
     buttons = [
         [_flow_button(service, f'Важное · не срочное ({counts[1]})', 'open', 1),
          _flow_button(service, f'Важное · срочное ({counts[2]})', 'open', 2)],
-        [_flow_button(service, f'Само разобрал ({counts[3]})', 'show', 'routine'),
-         _flow_button(service, f'В сводку ({counts[4]})', 'show', 'digestmatrix')],
+        [_flow_button(service, f'Не важное · срочное ({counts[3]}, сам разобрал)', 'show', 'routine')],
+        [_flow_button(service, f'Не важное · не срочное ({counts[4]}, сам разобрал)', 'show', 'digestmatrix')],
         [_flow_button(service, 'Разобрать по порядку', 'open'),
          _flow_button(service, f'Вопросы ({counts[QUESTIONS]})', 'open', QUESTIONS)],
     ]
@@ -784,9 +784,17 @@ class TelegramUI:
                 context.chat_data.pop(self.state_key(update, 'mail_input', target=chat), None)
                 await asyncio.to_thread(flow.update, digest='', section='', page=0, active=(), lane=0,
                                         position=1, singles=(), generation=state.generation + 1)
-                if state.queue and not await _edit_flow_message(context.bot, chat, state.queue,
-                                                               'Откройте очередь с табло «Почта».', None):
-                    await asyncio.to_thread(flow.update, queue=None)
+                # Demo reset: drop the old board and queue card so a fresh board appears at the bottom.
+                for old in (state.summary, state.queue):
+                    if old:
+                        try:
+                            await context.bot.delete_message(chat.chat_id, old)
+                        except TelegramError:
+                            logging.warning('Не удалось удалить старое табло почты %s', old)
+                await asyncio.to_thread(flow.update, summary=None, pinned=False, queue=None, digest='')
+                with suppress(TelegramError):
+                    await context.bot.delete_message(update.effective_message.chat_id,
+                                                     update.effective_message.message_id)
                 await publish_mail_flow(context.bot, chat, service, alerts=False)
         elif command in ('/metrics', '/hours'):
             await send_hours(context.bot, self.target(update, Event.CONVERSATION), service, legacy=command == '/metrics')
@@ -953,6 +961,7 @@ class TelegramUI:
                                    'Голосом скажите «Было … Стало …».')
             else:
                 result = await asyncio.to_thread(service.approve_protocol, item, int(version[0]))
+                await asyncio.to_thread(service.flush_demo_mail)
                 markup = None
                 if result.startswith('Протокол утверждён. Для отправки поручений'):
                     button = meeting_assignment_telegram.protocol_button(item, int(version[0]), scope)
@@ -1009,6 +1018,8 @@ class TelegramUI:
                 generation = int(key)
             await publish_mail_queue(context.bot, target, service, flow,
                                      operation=operation, generation=generation, page=page, lane=lane)
+            if operation == 'approve':
+                await asyncio.to_thread(service.flush_demo_mail)
         await publish_mail_flow(context.bot, target, service, alerts=False)
 
     def mail_input(self, update: Update, context: Context, service: Service) -> MailInput | None:
@@ -1104,6 +1115,8 @@ class TelegramUI:
             await paint()
         elif operation in ('approve', 'reject'):
             card = await asyncio.to_thread(service.finish_mail_card, item, revision, skip=operation == 'reject')
+            if operation == 'approve':
+                await asyncio.to_thread(service.flush_demo_mail)
             await paint()
         else:
             await paint()
@@ -1435,7 +1448,7 @@ def build_application(settings: Settings, transcribe: Transcribe | None = None, 
     if workspace and settings.topic_owner not in settings.chats():
         raise ValueError('В TELEGRAM_CHATS нет владельца группы с темами.')
     ui = TelegramUI(settings, transcribe or Deepgram(config.get('DEEPGRAM_API_KEY') or '', fallback=config.get('DEEPGRAM_API_KEY_2') or ''), workspace=workspace)
-    transport = MailTransport.from_config(config) if settings.mail_source == 'csv' else None
+    transport = MailTransport.from_config(config, demo=settings.demo) if settings.mail_source == 'csv' else None
 
     async def start(application: Application) -> None:
         if workspace:
@@ -1454,7 +1467,7 @@ def build_application(settings: Settings, transcribe: Transcribe | None = None, 
             await asyncio.gather(task, return_exceptions=True)
 
     async def report_error(update: object, context: Context) -> None:
-        LOG.error('Ошибка Telegram: %s', type(context.error).__name__)
+        LOG.error('Ошибка Telegram: %s: %s', type(context.error).__name__, context.error, exc_info=context.error)
         if isinstance(update, Update) and (location := ui.location(update)) is not None:
             with suppress(TelegramError, OSError):
                 await _text(context.bot, location[0], 'Действие прервалось. Повторите попытку.')

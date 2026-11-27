@@ -51,7 +51,7 @@ ROOM_ERROR = re.compile(r'^(?:Такого звонка нет|Такой вст
 WAKE_WORD = re.compile(r'\bагент\b', re.I)
 AVATAR_NAME = 'ИИ-агент Ивана Петрова'
 LEADER_NAME = 'Ивана Петрова'
-THINKING = 'Секунду, подумаю.'
+THINKING = 'Секунду.'
 REFERENCES = re.compile(r'\s+⟨s\d+(?:, s\d+)*⟩')
 ENABLE_MICROPHONE = re.compile(r'^Включить микрофон$', re.I)
 ENABLE_CAMERA = re.compile(r'^Включить камеру$', re.I)
@@ -59,7 +59,7 @@ ENABLE_CAMERA = re.compile(r'^Включить камеру$', re.I)
 
 def portrait(directory: Path, name: str) -> Image.Image:
     with Image.open(directory / f'{name}.png') as image:
-        return ImageOps.fit(image.convert('RGB'), (360, 360), Image.Resampling.LANCZOS)
+        return ImageOps.fit(image.convert("RGB"), (720, 720), Image.Resampling.LANCZOS)
 
 
 def portrait_script(directory: Path, static: bool, *, file_microphone: bool = False) -> str:
@@ -113,6 +113,9 @@ def buttons(page: Page, pattern: re.Pattern):
         page.get_by_role('link', name=pattern),
         page.get_by_title(pattern),
     )
+
+
+CLOSE_QUIET_MS = 8000
 
 
 async def leave_control(page: Page):
@@ -232,7 +235,7 @@ def prepare(args, meeting: Meeting, leader: str) -> list[tuple[str, bytes]]:
     if not questions:
         print('Подходящий прошлый протокол не найден. Проверьте заголовок встречи и индекс памяти.', flush=True)
     voice = Voice(args.piper_model)
-    greeting = f'Здравствуйте, я ИИ-агент {leader}, веду протокол. Если нужно моё мнение, обращайтесь ко мне: «Агент».'
+    greeting = f'Всем привет, это ИИ-агент {leader}.'
     texts = [REFERENCES.sub('', q.question) for q in questions]
     # Живой диалог: сразу задаём только первый вопрос, остальные помощник задаёт по ходу разговора.
     args.dialog_agenda = texts[1:]
@@ -247,6 +250,7 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
     started = time.monotonic()
     deadline = started + args.seconds if args.seconds else float('inf')
     absent_at = None
+    closing = {'at': 0.0}
     speech = None
     question_at = started
     audio_announced = False
@@ -340,7 +344,8 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
 
     async def confirm_close(utterance: str, bounds: tuple[float, float]) -> None:
         await answer(utterance, bounds, CLOSING_REPLY, kind='close')
-        stop.set()
+        # Не выходим сразу: руководитель может обсудить ещё вопрос. Уходим, когда в комнате стихнет.
+        closing['at'] = time.monotonic()
 
     async def intro(text: str, clip: bytes, last: bool) -> None:
         started_at = datetime.now(UTC).isoformat()
@@ -372,6 +377,10 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
             status = await media_frame(page).evaluate('() => window.meetingMedia.status()')
             if status['error']:
                 return status['error']
+            if closing['at'] and not speech and not turn.pending and status['quietMs'] >= CLOSE_QUIET_MS:
+                print(f"После подтверждения тишина {status['quietMs'] / 1000:.0f} с — выхожу", flush=True)
+                stop.set()
+                break
             if status['sendingAudio'] and not audio_announced:
                 print('Виртуальный микрофон подключён к WebRTC', flush=True)
                 audio_announced = True
