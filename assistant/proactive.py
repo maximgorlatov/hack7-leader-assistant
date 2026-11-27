@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import re
 from dataclasses import dataclass
 from datetime import date
@@ -20,7 +23,20 @@ if TYPE_CHECKING:
     from .morning import Event
 
 
+def demo_reply(email_id: str) -> str:
+    # Демо-съёмка с живым ящиком: заготовленные ответы Ивана на засеянные письма.
+    path = Path('.runtime/seed_replies.json')
+    if not path.is_file():
+        return ''
+    try:
+        return str(json.loads(path.read_text(encoding='utf-8')).get(email_id) or '')
+    except (OSError, ValueError):
+        return ''
+
+
 def reply_draft(email: Email, decision: Decision) -> str:
+    if text := demo_reply(email.id):
+        return text
     if decision.draft:
         return decision.draft
     subject = ' '.join(email.subject.split())[:160]

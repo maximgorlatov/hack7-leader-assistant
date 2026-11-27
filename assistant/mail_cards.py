@@ -11,6 +11,7 @@ from html import escape
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .assignment_matching import keywords
+from .proactive import demo_reply
 from .autonomy import MailDecision
 from .delivery import ADDRESS
 from .mail_groups import copies_label
@@ -202,7 +203,7 @@ def render_mail_card(card: MailCard, organization: Organization, timezone: tzinf
              f'<b>Суть:</b> {esc(_summary(mail))}']
     body = mail.body or 'В письме нет текста.'
     action = f'Поручить {person.name} · {reason}' if person else f'Ответить · {reason}'
-    prefer_digest = card.digest_preferred and not response.edited and not person
+    prefer_digest = card.digest_preferred and not response.edited and not person and not demo_reply(mail.id)
     if prefer_digest:
         action = 'Включить письмо в сводку'
     elif not response.text:
