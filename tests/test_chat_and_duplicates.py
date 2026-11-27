@@ -340,7 +340,8 @@ def test_assignment_confirmation_rolls_back_registry_and_queue_together(config, 
     assert len(artifacts(service, 'assignment')) == 1
 
 
-def test_duplicate_decision_cards_and_batch_resolution(config):
+def test_duplicate_decision_cards_and_batch_resolution(config, monkeypatch):
+    monkeypatch.setattr('assistant.service._now', lambda: NOW)
     service = Service(config, 'p01', clock=lambda: NOW)
     bot = AsyncMock()
     ui = TelegramUI(config, AsyncMock(), ())

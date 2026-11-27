@@ -11,7 +11,8 @@ from zoneinfo import ZoneInfo
 from .corrections import Corrections
 from .embeddings import HashEmbeddings
 from .mail_groups import mail_key
-from .models import DATASET, DEFAULT_PROFILE, Action, Email, Organization, category_key, read_inbox
+from .dates import moscow_today
+from .models import DATASET, DEFAULT_PROFILE, Action, Email, Organization, category_key
 from .profile import Profile, load_profile
 from .proactive import Commitment, MeetingReminder, commitments, meeting_reminders
 from .protocols import Protocol, read_protocols
@@ -59,6 +60,7 @@ class MorningPlan:
     approval_counts: dict[str, int] = field(default_factory=dict)
     commitments: tuple[Commitment, ...] = ()
     meeting_reminders: tuple[MeetingReminder, ...] = ()
+    protection_offered: bool = False
 
 
 def _ics_text(value: str) -> str:
@@ -140,7 +142,8 @@ def pending_mail(inbox: list[Email], today: date, profile: Profile,
                   key=received)
 
 
-def build_plan(today: date, profile: Profile, calendar: str | Path | None, tasks: str | Path | None,
+def build_plan(today: date, profile: Profile, calendar: str | Path | None,
+               tasks: str | Path | tuple[TaskRecord, ...] | None,
                triaged: list[tuple[Email, Decision]], *, resolved: set[str] | None = None,
                assignments: tuple[Assignment, ...] = (), extra_events: tuple[Event, ...] = (),
                organization: Organization = Organization(()), protocols: tuple[Protocol, ...] = ()) -> MorningPlan:
@@ -155,7 +158,7 @@ def build_plan(today: date, profile: Profile, calendar: str | Path | None, tasks
     meetings = []
     protected = []
     for event in day_events:
-        if set(event.categories).intersection(profile.protected_categories):
+        if set(event.categories).intersection((*profile.protected_categories, 'стратегия', 'один_на_один')):
             protected.append(event)
         else:
             meetings.append(event)
@@ -167,6 +170,8 @@ def build_plan(today: date, profile: Profile, calendar: str | Path | None, tasks
             continue
         block = Event(slot.title, datetime.combine(today, slot.start, profile.timezone),
                       datetime.combine(today, slot.end, profile.timezone))
+        if any(item.start == block.start and item.end == block.end for item in protected):
+            continue
         protected.append(block)
         for event in day_events:
             if block.start < event.end and event.start < block.end:
@@ -185,7 +190,7 @@ def build_plan(today: date, profile: Profile, calendar: str | Path | None, tasks
             counts[email.id] = len(group)
     approvals.sort(key=lambda item: item[0].received.replace(
         tzinfo=item[0].received.tzinfo or profile.timezone))
-    snapshot = read_tasks(tasks) if tasks else ()
+    snapshot = read_tasks(tasks) if isinstance(tasks, (str, Path)) else tasks or ()
     leader_tasks = owned_open(snapshot, profile.name)
     overdue = [Task(task.title, task.owner, task.due) for task in overdue_by_date(snapshot, today)]
     recurring = []
@@ -372,8 +377,10 @@ def render_telegram_html(plan: MorningPlan) -> tuple[str, ...]:
 
 
 def main() -> int:
+    from .demo_data import DemoData
+
     parser = argparse.ArgumentParser(description='План дня в формате Telegram HTML')
-    parser.add_argument('--today', type=date.fromisoformat, required=True, help='ГГГГ-ММ-ДД')
+    parser.add_argument('--today', type=date.fromisoformat, default=moscow_today(), help='ГГГГ-ММ-ДД')
     parser.add_argument('--dataset', type=Path, default=DATASET)
     parser.add_argument('--profile', type=Path, default=DEFAULT_PROFILE)
     add_mode_arguments(parser)
@@ -388,7 +395,8 @@ def main() -> int:
         parser.error(str(exc))
     profile = load_profile(args.profile)
     organization = Organization.load(args.dataset / 'org_structure.csv')
-    inbox = pending_mail(read_inbox(args.dataset / 'inbox.csv'), args.today, profile, set(args.resolved))
+    data = DemoData(args.dataset, args.today)
+    inbox = pending_mail(data.inbox(), args.today, profile, set(args.resolved))
     with Corrections(args.corrections or ':memory:') as corrections:
         triage = Triage(profile, organization, provider, corrections, mode=mode)
         triaged = [(email, triage.classify(email)) for email in inbox]
@@ -398,8 +406,9 @@ def main() -> int:
             parser.error(f'Реестр не найден: {args.registry}')
         with Registry(args.registry, profile, HashEmbeddings()) as registry:
             assignments = registry.assignments(args.today)
-    plan = build_plan(args.today, profile, args.dataset / 'calendar.ics', args.dataset / 'tasks.csv',
+    plan = build_plan(args.today, profile, None, data.tasks(),
                       triaged, assignments=assignments, organization=organization,
+                      extra_events=data.calendar(profile.timezone),
                       protocols=tuple(read_protocols(args.protocols)) if args.protocols else ())
     print('\n\n'.join(render_telegram_html(plan)))
     return int(any(decision.source == 'provider_error' for _, decision in triaged))

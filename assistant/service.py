@@ -13,12 +13,17 @@ from datetime import UTC, date, datetime, time, timedelta
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path
+from statistics import median
 from typing import TYPE_CHECKING
 
 from .authority import format_rub, record_expense
 from .autonomy import Autonomy, DecisionKey, Feedback, MailDecision, Trust, allowed, mail_decision_id
+from .briefing import Briefing, make_briefing
 from .caldav_calendar import CalDAVCalendar, CalendarError
+from .calendar_protection import (CalendarBlock, ONE_ON_ONE, SlotConflict, employee_of, first_free, fixed_blocks,
+                                  overlaps, propose, protected_kind, week_bounds)
 from .corrections import Corrections
+from .demo_data import DemoData
 from .delivery import ADDRESS, SCHEMA as ARTIFACTS, MailTransport, materialize, queue_event, queue_mail
 from .embeddings import HashEmbeddings
 from .followup import Followup, FollowupNotice, response_deadline
@@ -27,17 +32,18 @@ from .mail_cards import MailCard, MailResponse
 from .mail_groups import copies_label, mail_key
 from .memory import Memory, Source, protocol_sources
 from .metrics import closure_stats
-from .models import Action, Email, Organization, Person, Proposal, category_key, normalize, read_inbox
+from .model_usage import report as model_usage_report, track
+from .models import Action, Email, Organization, Person, Proposal, category_key, normalize
 from .morning import Event, MorningPlan, build_plan, day_label, parse_calendar
 from .profile_store import Profiles
 from .proactive import reply_draft, reply_key
 from .protocol_edit import apply_rules, followups, revised
 from .protocols import Mention, Protocol, parse_protocol, read_protocols
 from .providers import TriageProvider, make_provider
-from .registry import WRAPUP_SOURCE_PREFIX, Registry
+from .registry import WRAPUP_SOURCE_PREFIX, Assignment, Registry
 from .settings import Settings, checked_id
 from .style import StyleProfile, load_style
-from .tasks import overdue_by_date, owned_open, read_tasks
+from .tasks import overdue_by_date, owned_open
 from .triage import INTERNAL_ROLES, Decision, Triage
 
 if TYPE_CHECKING:
@@ -79,6 +85,9 @@ CREATE TABLE IF NOT EXISTS events (
     kind TEXT NOT NULL,
     detail TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS protocol_telegram_deliveries (
+    draft_id INTEGER PRIMARY KEY, delivered_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS morning_deliveries (
     day TEXT PRIMARY KEY
 );
@@ -115,8 +124,6 @@ CREATE TABLE IF NOT EXISTS meeting_requests (
     notice TEXT NOT NULL, needs_decision INTEGER NOT NULL
 );
 '''
-DEMO_PLAN_DAY = date(2026, 12, 8)
-DEMO_METRICS_DAY = date(2026, 12, 11)
 RECORDING_SOURCE_PREFIX = f'{WRAPUP_SOURCE_PREFIX}recording:'
 
 CORRECTION_ACTIONS = {
@@ -189,21 +196,25 @@ class ChatAction:
 
 class Service:
     def __init__(self, settings: Settings, profile_id: str, *,
-                 clock: Callable[[], datetime] = _now, provider: TriageProvider | None = None) -> None:
+                 clock: Callable[[], datetime] | None = None, provider: TriageProvider | None = None,
+                 demo_day: date | None = None) -> None:
         settings = settings.active()
         self.settings = settings
-        self.profile = Profiles(settings).get(checked_id(profile_id))
+        profile = Profiles(settings).get(checked_id(profile_id))
+        self.profile = replace(profile, require_expense_confirmation=True) if settings.confirm_expenses else profile
         self.dataset = settings.data_for(profile_id)
         self.directory = settings.state / profile_id
         self.directory.mkdir(parents=True, exist_ok=True)
         self.db_path = self.directory / 'assistant.sqlite3'
-        self.clock = clock
+        self.clock = clock or _now
         self.provider = provider
+        self.demo_day = demo_day
 
     def today(self) -> date:
-        if self.settings.demo and self.clock is _now:
-            return DEMO_PLAN_DAY
         return self.clock().astimezone(self.profile.timezone).date()
+
+    def dataset_view(self) -> DemoData:
+        return DemoData(self.dataset, self.demo_day or self.today())
 
     @contextmanager
     def database(self) -> Iterator[sqlite3.Connection]:
@@ -439,7 +450,7 @@ class Service:
         return None
 
     def mail_transport(self) -> MailTransport | None:
-        if self.settings.mail_source == 'imap' and not self.settings.demo and self.profile.id != self.settings.dataset_profile:
+        if self.profile.id != self.settings.dataset_profile:
             return None
         return MailTransport.from_config(self.settings.env(), mailbox=self._mailbox())
 
@@ -478,8 +489,7 @@ class Service:
         if self._mailbox():
             with self.database() as db:
                 return [email for row in db.execute('SELECT * FROM mail_items ORDER BY id') if (email := _email(row)).imap]
-        source = self.dataset / 'inbox.csv'
-        return read_inbox(source) if source.is_file() else []
+        return self.dataset_view().inbox()
 
     def _protocol_archive(self) -> Path:
         if self.profile.id == self.settings.dataset_profile:
@@ -646,6 +656,10 @@ class Service:
     def _telegram_sent(db: sqlite3.Connection, key: str) -> bool:
         return db.execute('SELECT 1 FROM telegram_deliveries WHERE key=?', (key,)).fetchone() is not None
 
+    def telegram_sent(self, key: str) -> bool:
+        with self.database() as db:
+            return self._telegram_sent(db, key)
+
     def mark_telegram_sent(self, key: str) -> None:
         with self.database() as db, db:
             db.execute('INSERT OR IGNORE INTO telegram_deliveries VALUES (?)', (key,))
@@ -660,6 +674,34 @@ class Service:
                 if not self._telegram_sent(db, f'notice:{row["rowid"]}')
             )
 
+    def assignment_board(self) -> tuple[Assignment, ...]:
+        today = self.today()
+        with self.registry() as registry:
+            return tuple(sorted((task for task in registry.assignments(today) if task.active),
+                                key=lambda task: (task.deadline[0] or date.max, task.title)))
+
+    def employee_briefing(self, selector: str) -> Briefing:
+        if not selector.strip():
+            raise ValueError('Напишите имя сотрудника после /brief.')
+        with self.database() as db, Registry(db, self.profile, HashEmbeddings()) as registry:
+            emails = {email.id: email for email in self.inbox()}
+            emails.update((row['source_id'], _email(row)) for row in db.execute('SELECT * FROM mail_items'))
+            return make_briefing(self, registry, selector, emails.values())
+
+    def due_briefings(self) -> tuple[tuple[str, str], ...]:
+        now = self.clock().astimezone(self.profile.timezone)
+        minutes = self.profile.calendar_protection.briefing_before_minutes
+        if not minutes:
+            return ()
+        upper = now + timedelta(minutes=minutes)
+        with self.database() as db:
+            return tuple((key, selector) for event in self._calendar_events(db, now, upper + timedelta(seconds=1))
+                         if now <= event.start <= upper and protected_kind(event) == ONE_ON_ONE
+                         and (selector := employee_of(event))
+                         and not self._telegram_sent(db, key := 'brief:' + hashlib.sha256(
+                             f'{event.start.isoformat()}:{normalize(selector)}'.encode()
+                         ).hexdigest()[:24]))
+
     def close_assignment(self, task_id: str) -> str:
         with self.database() as db, Registry(db, self.profile, HashEmbeddings()) as registry, db:
             db.execute('BEGIN IMMEDIATE')
@@ -670,14 +712,14 @@ class Service:
                 tracker.stop(f'notice:{notice_id}')
         return 'Поручение закрыто.'
 
-    def act_on_overdue(self, task_id: str, operation: str, new_due: str = '') -> str:
+    def act_on_overdue(self, task_id: str, operation: str, new_due: str = '', *, active=False) -> str:
         today = self.today()
         with self.database() as db, Registry(db, self.profile, HashEmbeddings()) as registry:
             with db:
                 db.execute('BEGIN IMMEDIATE')
                 task = next((item for item in registry.assignments(today) if item.id == task_id), None)
-                if task is None or not task.overdue(today):
-                    raise ValueError('Поручение больше не просрочено.')
+                if task is None or not (task.active if active else task.overdue(today)):
+                    raise ValueError('Поручение уже закрыто или отсутствует.' if active else 'Поручение больше не просрочено.')
                 due, _ = task.deadline
                 owner = task.owner or self.profile.name
                 if operation == 'take':
@@ -693,6 +735,10 @@ class Service:
                             raise ValueError('Введите новый срок в формате ГГГГ-ММ-ДД.') from exc
                         if new_due != deadline.isoformat() or deadline < today:
                             raise ValueError('Укажите сегодняшнюю или будущую дату в формате ГГГГ-ММ-ДД.')
+                        if deadline == due:
+                            return 'Этот срок уже установлен.'
+                        if active and due and deadline <= due:
+                            raise ValueError('При продлении укажите дату позже действующего срока.')
                         registry.revise(task, today, owner, deadline)
                         result = f'Новый срок поручения «{task.title}» — {day_label(deadline)}.'
                     elif operation == 'remind':
@@ -700,13 +746,14 @@ class Service:
                     else:
                         raise ValueError('Неизвестное действие с поручением.')
                     address = self._address(owner, self.organization())
-                    if address is None:
+                    if address is None and operation == 'remind':
                         raise ValueError('У исполнителя нет адреса в оргструктуре.')
-                    message = (self.style_profile().reminder(owner.split()[0], task.title) if operation == 'remind'
-                               else f'Новый срок по поручению «{task.title}» — {day_label(deadline)}.')
-                    key = f'overdue:{task_id}:{today}:{operation}:{due}:{address}'
-                    queue_mail(db, key, 'assignment_reminder', (address,), f'Поручение · {task.title}',
-                               message, self.clock())
+                    if address is not None:
+                        message = (self.style_profile().reminder(owner.split()[0], task.title) if operation == 'remind'
+                                   else f'Новый срок по поручению «{task.title}» — {day_label(deadline)}.')
+                        key = f'overdue:{task_id}:{today}:{operation}:{due}:{address}'
+                        queue_mail(db, key, 'assignment_reminder' if operation == 'remind' else 'assignment_extended',
+                                   (address,), f'Поручение · {task.title}', message, self.clock())
                 self._event(db, 'assignment_control', result)
             materialize(db, self.directory)
         return result
@@ -780,19 +827,32 @@ class Service:
                                    (mailbox.key,)).fetchone()
                 cursor = Cursor(prior[0], prior[1], datetime.fromisoformat(prior[2])) if prior else None
                 emails, checkpoint = mailbox.poll(cursor, self.clock(), cutoff)
+            snapshot = self.dataset_view() if emails is None else None
+            entries = snapshot.inbox() if snapshot is not None else emails
             known = {row[0] for row in db.execute('SELECT source_id FROM mail_items')}
             triage = self._triage(db, with_provider=True)
             pending = {}
-            for email in self.inbox() if emails is None else emails:
+            for email in entries:
                 received = email.received
                 if received.tzinfo is None:
                     received = received.replace(tzinfo=self.profile.timezone)
                 received = received.astimezone(self.profile.timezone)
                 if email.id not in known and received <= cutoff:
                     known.add(email.id)
-                    pending.setdefault(mail_key(email), []).append((email, received.date(), triage.classify(email)))
+                    with track(self, 'mail', mail_decision_id(email)):
+                        decision = triage.classify(email)
+                    pending.setdefault(mail_key(email), []).append((email, received.date(), decision))
             with db:
                 db.execute('BEGIN IMMEDIATE')
+                if snapshot is not None and snapshot.is_snapshot:
+                    by_id = {email.id: email for email in entries}
+                    for row in db.execute('SELECT * FROM mail_items').fetchall():
+                        old = _email(row)
+                        current = by_id.get(old.id)
+                        if (current is not None and current.from_email == old.from_email
+                                and not old.imap and current != old):
+                            db.execute('UPDATE mail_items SET received_day=?, payload=? WHERE id=?',
+                                       (current.received.date().isoformat(), _json(asdict(current)), row['id']))
                 existing = self._mail_groups(db)
                 autonomy = self._autonomy(db) if pending else None
                 for group in existing.values():
@@ -895,33 +955,89 @@ class Service:
         with self.database() as db:
             rows = db.execute('SELECT * FROM mail_items WHERE resolution IS NULL ORDER BY id').fetchall()
             plan = self._build_plan(today, db, [(_email(row), _decision(row)) for row in rows], tasks)
-            with db:
-                for slot in self.profile.protected_slots:
-                    if today.weekday() in slot.weekdays:
-                        start = datetime.combine(today, slot.start, self.profile.timezone)
-                        end = datetime.combine(today, slot.end, self.profile.timezone)
-                        key = f'strategy:{today}:{slot.start}:{slot.end}:{slot.title}'
-                        queue_event(db, key, slot.title, start, end, self.clock(), 'strategy')
-            materialize(db, self.directory)
             ids = {row['source_id']: row['id'] for row in rows}
         return plan, ids
 
-    def _build_plan(self, today, db, triaged, assignments) -> MorningPlan:
-        calendar = self.dataset / 'calendar.ics'
-        snapshot = self.dataset / 'tasks.csv'
+    def _calendar_events(self, db, start: datetime, end: datetime) -> tuple[Event, ...]:
         remote = self._calendar()
         extra = tuple(event for (content,) in db.execute(
-            "SELECT content FROM artifacts WHERE kind='followup' "
+            "SELECT content FROM artifacts WHERE folder='calendar' AND kind IN ('followup', 'protected', 'strategy') "
             'AND (? OR key NOT IN (SELECT artifact FROM caldav_deliveries))', (remote is None,),
         ) for event in parse_calendar(content.decode('utf-8-sig'), self.profile.timezone))
-        if remote:
-            start = datetime.combine(today, time.min, self.profile.timezone)
-            extra += remote.events(start, start + timedelta(days=1), self.profile.timezone)
+        events = remote.events(start, end, self.profile.timezone) if remote else self.dataset_view().calendar(
+            self.profile.timezone
+        )
+        return tuple(event for event in dict.fromkeys((*extra, *events)) if event.start < end and event.end >= start)
+
+    def _week_blocks(self, db, week: date) -> tuple[CalendarBlock, ...]:
+        first, last = week_bounds(week)
+        start = datetime.combine(first, time.min, self.profile.timezone)
+        end = datetime.combine(last + timedelta(days=1), time.min, self.profile.timezone)
+        org = self.organization()
+        employees = {}
+        for selector in self.profile.calendar_protection.employees:
+            person = org.resolve(selector) or org.resolve(selector.partition('@')[0])
+            name = person.name if person else selector
+            employees.setdefault(normalize(name), (selector, name))
+        return propose(self.profile, self.clock().astimezone(self.profile.timezone), week,
+                       self._calendar_events(db, start, end), tuple(employees.values()))
+
+    def protected_proposals(self, week: date) -> tuple[CalendarBlock, ...]:
+        with self.database() as db:
+            return self._week_blocks(db, week)
+
+    @staticmethod
+    def protection_key(blocks: tuple[CalendarBlock, ...]) -> str:
+        return hashlib.sha256(_json([asdict(block) for block in blocks]).encode()).hexdigest()[:12]
+
+    def reserve_protection(self, week: date, expected: str) -> int:
+        with self.database() as db:
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                receipt = f'protected:{week}:{expected}'
+                if self._telegram_sent(db, receipt):
+                    return 0
+                proposals = self._week_blocks(db, week)
+                if not proposals or self.protection_key(proposals) != expected:
+                    raise ValueError('Свободные слоты изменились. Откройте предложение заново через /protect.')
+                org = self.organization()
+                for block in proposals:
+                    address = self._address(block.employee, org) if block.employee else None
+                    queue_event(db, f'protected:{block.start.isoformat()}:{block.category}', block.title,
+                                block.start, block.end, self.clock(), 'protected',
+                                (address,) if address else (), category=block.category)
+                db.execute('INSERT INTO telegram_deliveries VALUES (?)', (receipt,))
+                self._event(db, 'calendar_protected', f'Блоков записано · {len(proposals)}')
+            materialize(db, self.directory)
+        return len(proposals)
+
+    def validate_meeting_slot(self, db, start: datetime, end: datetime, *, extra=()) -> None:
+        start, end = (value.astimezone(self.profile.timezone) for value in (start, end))
+        last = end.date() + timedelta(days=7)
+        events = self._calendar_events(db, datetime.combine(start.date(), time.min, self.profile.timezone),
+                                       datetime.combine(last + timedelta(days=1), time.min, self.profile.timezone))
+        blocked = (*fixed_blocks(self.profile, start.date(), last), *extra)
+        protected = (*blocked, *(event for event in events if protected_kind(event)
+                                 or set(event.categories).intersection(self.profile.protected_categories)))
+        if not overlaps(start, end, protected):
+            return
+        alternative = first_free(self.profile, max(start, self.clock()), end - start, (*events, *blocked), last_day=last)
+        when = (f' Предлагаю {day_label(alternative.date())}, {alternative:%H:%M}–'
+                f'{alternative + (end - start):%H:%M}.' if alternative else ' Свободного времени на неделю нет.')
+        raise SlotConflict(f'Время {day_label(start.date())}, {start:%H:%M} занято.{when}')
+
+    def _build_plan(self, today, db, triaged, assignments) -> MorningPlan:
+        snapshot = self.dataset_view()
+        start = datetime.combine(today, time.min, self.profile.timezone)
+        extra = self._calendar_events(db, start, start + timedelta(days=1))
         archive = self._protocol_archive()
-        return build_plan(today, self.profile, calendar if remote is None and calendar.is_file() else None,
-                          snapshot if snapshot.is_file() else None, triaged,
+        plan = build_plan(today, self.profile, None, snapshot.tasks(), triaged,
                           assignments=assignments, extra_events=extra, organization=self.organization(),
                           protocols=tuple(read_protocols(archive)) if archive.is_dir() else ())
+        config = self.profile.calendar_protection
+        return replace(plan, protection_offered=bool(
+            config.strategy_minutes or config.one_on_one_minutes or self.profile.protected_slots
+        ))
 
     def _mail_for_chat(self, db: sqlite3.Connection, today: date, triage: Triage):
         cutoff = (datetime.combine(today, self.profile.morning_at, self.profile.timezone)
@@ -989,8 +1105,7 @@ class Service:
                 earlier = next((turn['body'] for turn in reversed(history) if turn['role'] == 'user'), '')
                 search_query = f'{question}\n{earlier}'
             hits = memory.search(self.profile, search_query, 5, kinds=('summary', 'transcript'), extra=local_sources)
-        task_file = self.dataset / 'tasks.csv'
-        snapshot = read_tasks(task_file) if task_file.is_file() else ()
+        snapshot = self.dataset_view().tasks()
         people = {person.id: person.name for person in self.organization().people}
         return {
             'profile': {key: getattr(self.profile, key) for key in (
@@ -1593,11 +1708,9 @@ class Service:
         key = normalize(selector)
         known = {task.id: (task.title, task.owner or '', task.deadline[0])
                  for task in registry.assignments(today) if task.active}
-        path = self.dataset / 'tasks.csv'
-        if path.is_file():
-            for task in read_tasks(path):
-                if task.active:
-                    known.setdefault(task.id, (task.title, task.owner, task.due))
+        for task in self.dataset_view().tasks():
+            if task.active:
+                known.setdefault(task.id, (task.title, task.owner, task.due))
         matches = [record for item, record in known.items() if key in (normalize(item), normalize(record[0]))]
         matches = tuple(dict.fromkeys(matches))
         return matches[0] if len(matches) == 1 else None
@@ -1644,6 +1757,12 @@ class Service:
     def mark_announced(self, item: int) -> None:
         with self.database() as db, db:
             db.execute('UPDATE drafts SET announced=1 WHERE id=?', (item,))
+            inserted = db.execute(
+                'INSERT OR IGNORE INTO protocol_telegram_deliveries '
+                'SELECT id, ? FROM drafts WHERE id=?', (self.clock().astimezone(UTC).isoformat(), item),
+            ).rowcount
+            if inserted:
+                self._event(db, 'protocol_telegram_delivered', str(item))
 
     def edit_protocol(self, item: int, revision: int, text: str) -> tuple[Draft, str]:
         with self.database() as db, db:
@@ -1676,47 +1795,39 @@ class Service:
                 kind = 'assign_owner'
             queue_mail(db, f'notice:{row["rowid"]}', kind, (recipient,), message, message, self.clock())
 
+    def _validate_protocol_events(self, db, body: str) -> None:
+        checked = []
+        for start, end, title in followups(body, self.profile):
+            self.validate_meeting_slot(db, start, end, extra=checked)
+            checked.append(Event(title, start, end))
+
     def approve_protocol(self, item: int, revision: int) -> str:
-        with self.database() as db:
+        with self.database() as db, Registry(db, self.profile, HashEmbeddings()) as registry:
             with db:
                 db.execute('BEGIN IMMEDIATE')
                 row = self._draft_row(db, item, revision)
-                if row['status'] == 'draft':
-                    approved_day = (self.clock().astimezone(self.profile.timezone).date()
-                                    if row['source'].startswith(WRAPUP_SOURCE_PREFIX) else self.today())
-                    db.execute("UPDATE drafts SET status='approving', approved_day=? WHERE id=?",
-                               (approved_day.isoformat(), item))
-                row = self._draft_row(db, item, revision)
-            if row['status'] == 'approved':
-                materialize(db, self.directory)
-                self._save_recording_approval(row['source'], row['body'])
-                return 'Протокол уже утверждён. Локальная рассылка готова.'
+                already_approved = row['status'] == 'approved'
+                events = followups(row['body'], self.profile)
+                if not already_approved:
+                    self._validate_protocol_events(db, row['body'])
+                    approved_day = date.fromisoformat(row['approved_day']) if row['approved_day'] else self.today()
+                    file = f'telegram/protocol-{item}.txt'
+                    day = date.fromisoformat(row['meeting_day'])
+                    protocol = parse_protocol(row['body'], file, meeting_day=day)
+                    wrapup = row['source'].startswith(WRAPUP_SOURCE_PREFIX)
+                    render = None
+                    if wrapup:
+                        style = self.style_profile()
+                        response_due = response_deadline(datetime.fromisoformat(row['ready_at']),
+                                                         self.profile.timezone, approved_day)
 
-            file = f'telegram/protocol-{item}.txt'
-            day = date.fromisoformat(row['meeting_day'])
-            protocol = parse_protocol(row['body'], file, meeting_day=day)
-            wrapup = row['source'].startswith(WRAPUP_SOURCE_PREFIX)
-            response_due = None
-            render = None
-            if wrapup:
-                style = self.style_profile()
-                response_due = response_deadline(datetime.fromisoformat(row['ready_at']), self.profile.timezone,
-                                                 date.fromisoformat(row['approved_day']))
+                        def render(title: str, owner: str, deadline: str) -> str:
+                            text = style.draft_assignment(title, name=owner.split()[0], due=deadline)
+                            return f'{text} Жду ответ до {response_due:%d.%m.%Y, %H:%M}.'
 
-                def render(title: str, owner: str, deadline: str) -> str:
-                    text = style.draft_assignment(title, name=owner.split()[0], due=deadline)
-                    return f'{text} Жду ответ до {response_due:%d.%m.%Y, %H:%M}.'
-
-            with self.registry() as registry:
-                ids = registry.approve(protocol)
-                registry.dispatch(file, date.fromisoformat(row['approved_day']), render=render)
-                if wrapup:
-                    titles = {assignment.id: assignment.title for assignment in registry.assignments()}
-            recipients = tuple(json.loads(row['recipients']))
-            events = followups(row['body'], self.profile)
-            with db:
-                db.execute('BEGIN IMMEDIATE')
-                if self._draft_row(db, item, revision)['status'] != 'approved':
+                    ids = registry.approve(protocol)
+                    registry.dispatch(file, approved_day, render=render)
+                    recipients = tuple(json.loads(row['recipients']))
                     if recipients:
                         queue_mail(db, f'protocol:{item}', 'protocol', recipients,
                                    f'Протокол · {protocol.title}', row['body'], self.clock())
@@ -1725,6 +1836,7 @@ class Service:
                                     self.clock(), 'followup', recipients)
                     self._sync_notices(db)
                     if wrapup:
+                        titles = {assignment.id: assignment.title for assignment in registry.assignments()}
                         tracker = self._followup(db, style=style)
                         org = self.organization()
                         for notice_id, task_id, owner in db.execute(
@@ -1736,7 +1848,8 @@ class Service:
                                 assignee = org.resolve(address.partition('@')[0])
                                 tracker.start(f'notice:{notice_id}', titles[task_id], assignee.id if assignee else address,
                                               owner.split()[0], due=response_due)
-                    db.execute("UPDATE drafts SET status='approved' WHERE id=?", (item,))
+                    db.execute("UPDATE drafts SET status='approved', approved_day=? WHERE id=?",
+                               (approved_day.isoformat(), item))
                     count = db.execute(
                         'SELECT count(*) FROM assignment_outbox WHERE profile_id=? AND event_key=? '
                         "AND kind IN ('assignment', 'assign_owner')", (self.profile.id, file),
@@ -1745,6 +1858,8 @@ class Service:
                                 f'Поручения разосланы · {count}. Встреч в календаре · {len(events)}')
             materialize(db, self.directory)
             self._save_recording_approval(row['source'], row['body'])
+        if already_approved:
+            return 'Протокол уже утверждён. Локальная рассылка готова.'
         calendar_status = f'Встречи в календаре · {len(events)}.'
         if events:
             try:
@@ -1772,21 +1887,45 @@ class Service:
                 db.execute('INSERT OR IGNORE INTO morning_deliveries VALUES (?)', (today.isoformat(),))
             return db.execute('SELECT 1 FROM morning_deliveries WHERE day=?', (today.isoformat(),)).fetchone() is not None
 
-    def metrics(self, today: date | None = None) -> dict:
-        today = today or (DEMO_METRICS_DAY if self.settings.demo else self.today())
-        start = today - timedelta(days=today.weekday())
+    def metrics(self, today: date | None = None, *, since: date | None = None) -> dict:
+        today = today or self.today()
+        start = since or today - timedelta(days=today.weekday())
         with self.registry() as registry:
             tasks = closure_stats(registry.assignments(today))
-        snapshot_path = self.dataset / 'tasks.csv'
-        snapshot = read_tasks(snapshot_path) if snapshot_path.is_file() else ()
+        snapshot = self.dataset_view().tasks()
         attention = set(owned_open(snapshot, self.profile.name)) | set(overdue_by_date(snapshot, today))
         with self.database() as db:
+            dates = (start.isoformat(), today.isoformat())
+            groups = {
+                key: group for key, group in self._mail_groups(db).items()
+                if any(dates[0] <= row['received_day'] <= dates[1] for row in group)
+            }
+            autonomous = sum(all(
+                row['resolution'] == 'autonomous' or
+                (row['resolution'] is None and _decision(row).action != Action.ASK)
+                for row in group
+            ) for group in groups.values())
             mail = db.execute(
                 "SELECT count(*) AS total, count(*) FILTER (WHERE first_action != ? OR resolution='autonomous') AS autonomous, "
                 'count(*) FILTER (WHERE resolution IS NULL AND json_extract(decision, "$.action")=?) AS pending '
-                'FROM mail_items WHERE received_day BETWEEN ? AND ?',
-                (Action.ASK, Action.ASK, start.isoformat(), today.isoformat()),
+                'FROM mail_items WHERE received_day BETWEEN ? AND ?', (Action.ASK, Action.ASK, *dates),
             ).fetchone()
+            deliveries = [
+                (datetime.fromisoformat(row['delivered_at']) - datetime.fromisoformat(row['ended_at'])).total_seconds()
+                for row in db.execute(
+                    'SELECT ended_at, delivered_at FROM drafts JOIN protocol_telegram_deliveries ON draft_id=id'
+                ) if start <= datetime.fromisoformat(row['delivered_at']).astimezone(self.profile.timezone).date()
+                <= today and row['delivered_at'] >= row['ended_at']
+            ]
+            plans = db.execute('SELECT count(*) FROM morning_deliveries WHERE day BETWEEN ? AND ?', dates).fetchone()[0]
+            reminders = sum(start <= datetime.fromisoformat(row['created']).astimezone(self.profile.timezone).date()
+                            <= today for row in db.execute(
+                "SELECT created FROM artifacts WHERE kind IN "
+                "('assignment_reminder', 'due_soon', 'followup_reminder', 'meeting_promise', 'meeting_reminder')"
+            ))
+            costs, calls, unpriced, incoming, outgoing, total_tokens = model_usage_report(
+                self.directory / 'model-usage.sqlite3', start, today
+            )
             protocols = db.execute(
                 'SELECT ended_at, ready_at FROM drafts WHERE meeting_day BETWEEN ? AND ?',
                 (start.isoformat(), today.isoformat()),
@@ -1794,14 +1933,27 @@ class Service:
             seconds = sum((datetime.fromisoformat(row['ready_at']) - datetime.fromisoformat(row['ended_at'])).total_seconds()
                           for row in protocols)
             assumption = self.profile.time_assumptions
-            minutes = (mail['autonomous'] * assumption.minutes_per_email
-                       + assumption.delegated_meetings_per_week * assumption.minutes_per_meeting
-                       + len(protocols) * assumption.minutes_per_protocol)
+            minutes_by_kind = {
+                'mail': autonomous * assumption.minutes_per_email,
+                'protocol': len(protocols) * assumption.minutes_per_protocol,
+                'plan': plans * assumption.minutes_per_plan,
+                'reminder': reminders * assumption.minutes_per_reminder,
+            }
+            minutes = sum(minutes_by_kind.values())
             return {
-                'week_start': start, 'through': today, 'hours': round(minutes / 60, 2),
+                'week_start': start, 'through': today,
+                'hours': round((mail['autonomous'] * assumption.minutes_per_email
+                                + minutes_by_kind['protocol']
+                                + assumption.delegated_meetings_per_week * assumption.minutes_per_meeting) / 60, 2),
+                'tracked_hours': round(minutes / 60, 2), 'minutes_by_kind': minutes_by_kind,
+                'minutes_counts': {'mail': autonomous, 'protocol': len(protocols), 'plan': plans, 'reminder': reminders},
+                'telegram_median': round(median(deliveries), 1) if deliveries else None,
+                'telegram_protocols': len(deliveries), 'costs': costs, 'model_calls': calls,
+                'model_unpriced': unpriced, 'input_tokens': incoming, 'output_tokens': outgoing, 'total_tokens': total_tokens,
                 'assumptions': assumption, 'mail_total': mail['total'], 'mail_autonomous': mail['autonomous'],
                 'mail_pending': mail['pending'], 'mail_percent': (round(100 * mail['autonomous'] / mail['total'], 1)
                                                                if mail['total'] else None),
+                'unique_mail_total': len(groups), 'unique_mail_autonomous': autonomous,
                 'protocols': len(protocols), 'protocol_seconds': round(seconds / len(protocols), 1) if protocols else None,
                 'tasks': tasks, 'open_before': sum(task.active for task in snapshot), 'open_after': len(attention),
                 'corrections': Corrections(db).learned_count(self.profile.id),

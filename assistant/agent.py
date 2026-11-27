@@ -34,19 +34,20 @@ from .bot import (
     build_application,
 )
 from .chat import _display_names, _proactive_offers, _reference_names, answer_question
+from .calendar_protection import SlotConflict
 from .delivery import ADDRESS, materialize, queue_event, queue_mail
 from .embeddings import HashEmbeddings
 from .mail_groups import mail_key
 from .memory import Source
 from .models import Action
-from .morning import parse_calendar, read_calendar
+from .morning import parse_calendar
 from .proactive import reply_draft, reply_key
 from .protocols import Mention, Protocol
+from .model_usage import model_call
 from .providers import ChatProvider, ClaudeProvider, ProviderError
 from .registry import Registry
 from .service import ChatAction, Service, _decision, _decision_priority, _email
 from .settings import Settings
-from .tasks import read_tasks
 from .triage import Triage
 
 LOG = logging.getLogger(__name__)
@@ -248,10 +249,9 @@ def _snapshot_protocols(service: Service, directory: Path, approved, question: s
 def _snapshot(service: Service, root: Path, question: str, attachment: Attachment | None) -> tuple[dict, list[dict], dict]:
     today = service.today()
     timezone = service.profile.timezone
-    tasks_file = service.dataset / 'tasks.csv'
-    tasks = read_tasks(tasks_file) if tasks_file.is_file() else ()
-    calendar_file = service.dataset / 'calendar.ics'
-    events = list(read_calendar(calendar_file, timezone)) if calendar_file.is_file() else []
+    snapshot = service.dataset_view()
+    tasks = snapshot.tasks()
+    events = list(snapshot.calendar(timezone))
     with service.registry() as registry:
         assignments = registry.assignments(today)
     with service.database() as db:
@@ -440,14 +440,16 @@ def _run_cli(provider: ClaudeProvider, root: Path, progress: Callable[[str], Non
         with subprocess.Popen(_cli_command(provider, root), cwd=root, env=env, stdin=prompt,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True) as child:
             try:
-                return _read_stream(child, monotonic() + TIMEOUT, progress)
+                with model_call(provider.name, provider.model) as usage:
+                    return _read_stream(child, monotonic() + TIMEOUT, progress, usage=usage)
             finally:
                 if child.returncode is None:
                     with suppress(ProcessLookupError):
                         os.killpg(child.pid, signal.SIGKILL)
 
 
-def _read_stream(child: subprocess.Popen, deadline: float, progress: Callable[[str], None] | None) -> str:
+def _read_stream(child: subprocess.Popen, deadline: float, progress: Callable[[str], None] | None,
+                 *, usage: dict | None = None) -> str:
     result = None
     pending = bytearray()
 
@@ -458,6 +460,8 @@ def _read_stream(child: subprocess.Popen, deadline: float, progress: Callable[[s
             _report_tools(message, progress)
             if message.get('type') == 'result':
                 result = message
+                if usage is not None and isinstance(message.get('usage'), dict):
+                    usage.update(message['usage'])
         pending.clear()
 
     with selectors.DefaultSelector() as selector:
@@ -563,8 +567,7 @@ def _reminder_target(service: Service, registry: Registry, task_id: str) -> tupl
     if assignment is not None and assignment.active:
         title, owner, due = assignment.title, assignment.owner, next(filter(None, assignment.deadline), None)
     elif assignment is None:
-        path = service.dataset / 'tasks.csv'
-        task = next((task for task in read_tasks(path) if task.id == task_id), None) if path.is_file() else None
+        task = next((task for task in service.dataset_view().tasks() if task.id == task_id), None)
         if task is None or not task.active:
             raise ValueError('Открытая задача для напоминания не найдена.')
         title, owner, due = task.title, task.owner, task.due
@@ -599,6 +602,7 @@ def _prepare_action(service: Service, db, registry: Registry, raw) -> tuple[dict
         start, end = (_action_time(action[key], service) for key in ('start', 'end'))
         if start.timestamp() >= end.timestamp():
             raise ValueError('Встреча должна закончиться после её начала.')
+        service.validate_meeting_slot(db, start, end)
         people = tuple(service._assignee(db, route) for route in action.get('participants', []))
         action.update(start=start.isoformat(), end=end.isoformat(),
                       participants=list(dict.fromkeys(person.id for person in people)))
@@ -610,7 +614,7 @@ def _prepare_action(service: Service, db, registry: Registry, raw) -> tuple[dict
 
 
 def _stage_turn(service: Service, question: str, answer: str, actions: list,
-                source: str) -> tuple[tuple[tuple[int, str], ...], int]:
+                source: str, *, conflicts: list[str] | None = None) -> tuple[tuple[tuple[int, str], ...], int]:
     proposals = []
     rejected = max(0, len(actions) - MAX_ACTIONS)
     with service.database() as db, Registry(db, service.profile, HashEmbeddings()) as registry, db:
@@ -619,6 +623,12 @@ def _stage_turn(service: Service, question: str, answer: str, actions: list,
         for raw in actions[:MAX_ACTIONS]:
             try:
                 action, preview = _prepare_action(service, db, registry, raw)
+            except SlotConflict as exc:
+                if conflicts is not None:
+                    conflicts.append(str(exc))
+                else:
+                    rejected += 1
+                continue
             except ValueError:
                 rejected += 1
                 continue
@@ -662,6 +672,7 @@ def _execute_action(service: Service, db, registry: Registry, item: int, action:
     if any(address is None for address in recipients):
         raise ValueError('Адрес участника встречи изменился. Подготовьте новое предложение.')
     start, end = (datetime.fromisoformat(action[key]) for key in ('start', 'end'))
+    service.validate_meeting_slot(db, start, end)
     queue_event(db, f'agent:meeting:{item}', action['body'], start, end, service.clock(), 'followup', recipients)
     return 'Встреча добавлена в локальную очередь календаря Outlook.'
 
@@ -738,7 +749,10 @@ def answer_with_agent(service: Service, question: str, providers: tuple[ChatProv
         offers = _proactive_offers(question, day_plan, mail, tuple(selected))
         actions = pending
 
-    proposals, rejected = _stage_turn(service, question, text, actions, options.source)
+    conflicts = []
+    proposals, rejected = _stage_turn(service, question, text, actions, options.source, conflicts=conflicts)
+    if conflicts:
+        text += '\n\n' + '\n'.join(dict.fromkeys(conflicts))
     if rejected or exceeds_limit:
         text += '\n\nЧасть предложений недоступна. Письма с обязательным согласованием открываются через /plan.'
     return AgentReply(text, proposals, **offers)

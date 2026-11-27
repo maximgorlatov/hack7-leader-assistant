@@ -11,6 +11,7 @@ import wave
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -20,15 +21,32 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
 SAMPLE_RATE = 16_000
+WAV_CHECKPOINT = 10
 GEMINI = 'https://generativelanguage.googleapis.com/v1beta'
 
 
 @dataclass(frozen=True)
 class Segment:
-    speaker: int | None
+    speaker: int | str | None
     start: float
     end: float
     text: str
+
+
+def wav_sink(wav: wave.Wave_write, audio: BinaryIO) -> Callable[[bytes], None]:
+    checkpoint = time.monotonic()
+
+    def write(packet: bytes) -> None:
+        nonlocal checkpoint
+        now = time.monotonic()
+        if now >= checkpoint:
+            wav.writeframes(packet)
+            audio.flush()
+            checkpoint = now + WAV_CHECKPOINT
+        else:
+            wav.writeframesraw(packet)
+
+    return write
 
 
 def deepgram_segments(event: dict) -> list[Segment]:
@@ -50,7 +68,7 @@ def deepgram_segments(event: dict) -> list[Segment]:
 
 
 class Deepgram:
-    def __init__(self, *, on_speech: Callable[[str], None], keyterms: list[str],
+    def __init__(self, *, keyterms: list[str], on_speech: Callable[[str], None] | None = None,
                  on_final: Callable[[Segment], None] | None = None, api_key: str | None = None) -> None:
         api_key = api_key or os.environ.get('DEEPGRAM_API_KEY')
         options = {
@@ -72,6 +90,7 @@ class Deepgram:
         self.closing = False
         self.finished = False
         self.audio_bytes = 0
+        self.recorded_bytes = 0
         self.record: Callable[[bytes], None] | None = None
 
     def feed(self, data: str) -> None:
@@ -83,6 +102,7 @@ class Deepgram:
                 raise ValueError('Неверный размер PCM-пакета')
             if self.record is not None:
                 self.record(packet)
+                self.recorded_bytes += len(packet)
             if not self.error:
                 self.queue.put_nowait(packet)
         except (ValueError, binascii.Error, asyncio.QueueFull):
@@ -130,7 +150,7 @@ class Deepgram:
                 if event.get('type') != 'Results':
                     continue
                 segments = deepgram_segments(event)
-                if segments and not self.closing:
+                if segments and self.on_speech is not None and not self.closing:
                     self.on_speech(' '.join(segment.text for segment in segments))
                 if event.get('is_final'):
                     self.segments.extend(segments)
@@ -193,7 +213,7 @@ class Voice:
             audio = self._piper(text)
         else:
             import hashlib
-            # Один постоянный голос — Яндекс SpeechKit (Максим 26.11: голос не должен меняться).
+            # Яндекс SpeechKit используется как постоянный голос аватара.
             cache = Path('meeting-output/tts_cache_yandex125') / (hashlib.sha256(text.encode()).hexdigest()[:24] + '.wav')
             if cache.is_file():
                 audio = cache.read_bytes()

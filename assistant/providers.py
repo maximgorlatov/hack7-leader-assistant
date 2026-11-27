@@ -6,6 +6,10 @@ import re
 import runpy
 import subprocess
 import tempfile
+import ssl
+import time
+from threading import Lock
+from uuid import uuid4
 from dataclasses import asdict, dataclass
 from math import sqrt
 from pathlib import Path
@@ -14,6 +18,7 @@ from typing import Protocol
 import httpx
 
 from .corrections import Correction, email_content
+from .model_usage import model_call
 from .models import Action, Email, Person, Proposal, category_key, normalize
 from .profile import Profile
 
@@ -172,6 +177,10 @@ class CodexProvider:
         self._ask = None
 
     def respond(self, prompt: str) -> str:
+        with model_call(self.name, self.model or 'default') as usage:
+            return self._respond(prompt, usage)
+
+    def _respond(self, prompt: str, usage: dict) -> str:
         try:
             if self._ask is None:
                 self._ask = runpy.run_path(str(self.path))['ask']
@@ -181,6 +190,11 @@ class CodexProvider:
                     timeout=self.timeout, workspace=Path(workspace),
                     **({'model': self.model} if self.model else {}),
                 )
+            counters = getattr(result, 'usage', None)
+            if isinstance(counters, dict):
+                usage.update(counters)
+            else:
+                usage['total_tokens'] = getattr(result, 'tokens', None)
             if not result.ok or not isinstance(result.text, str) or not result.text.strip():
                 raise ProviderError('Codex не вернул ответ')
             return result.text.strip()
@@ -203,6 +217,10 @@ class ClaudeProvider:
         return self._run(prompt, system_prompt=system_prompt)
 
     def _run(self, prompt: str, *, system_prompt: str | None = None, schema: dict | None = None) -> str:
+        with model_call(self.name, self.model) as usage:
+            return self._call_cli(prompt, system_prompt, schema, usage)
+
+    def _call_cli(self, prompt: str, system_prompt: str | None, schema: dict | None, usage: dict) -> str:
         # The CLI uses the bot account's login. Keep application secrets out of the child process.
         env = {key: value for key, value in os.environ.items()
                if key in {'HOME', 'PATH', 'LANG', 'USER', 'LOGNAME', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
@@ -220,6 +238,8 @@ class ClaudeProvider:
                 result = subprocess.run(command, cwd=workspace, input=prompt, capture_output=True,
                                         encoding='utf-8', timeout=self.timeout, env=env)
             data = json.loads(result.stdout or '{}')
+            if isinstance(data.get('usage'), dict):
+                usage.update(data['usage'])
             if result.returncode or data.get('is_error'):
                 raise ProviderError('Claude не вернул ответ')
             if schema is not None:
@@ -252,6 +272,9 @@ def _classify(provider: ChatProvider, request: TriageRequest) -> Proposal:
 
 def chat_providers(settings: dict) -> tuple[ChatProvider, ...]:
     codex = CodexProvider(settings.get('CODEX_LIB_PATH') or CODEX_LIB, model=settings.get('MODEL_NAME') or None)
+    selected = settings.get('MODEL_PROVIDER')
+    if selected in ('gigachat', 'compatible'):
+        return (make_provider(selected, settings),)
     name = settings.get('CHAT_PROVIDER') or 'claude'
     if name == 'claude':
         return _claude(settings), codex
@@ -291,16 +314,82 @@ class CompatibleProvider:
         self.client = client
 
     def classify(self, request: TriageRequest) -> Proposal:
+        return _classify(self, request)
+
+    def _post(self, payload: dict):
         post = self.client.post if self.client else httpx.post
-        try:
-            response = post(self.url, headers=self.headers, timeout=30, json={
-                'model': self.model,
-                'messages': [{'role': 'user', 'content': build_prompt(request)}],
-            })
-            response.raise_for_status()
-            return parse_proposal(response.json()['choices'][0]['message']['content'])
-        except (httpx.HTTPError, TypeError, ValueError, KeyError, IndexError, AttributeError) as exc:
-            raise ProviderError('Провайдер compatible не вернул корректное решение') from exc
+        return post(self.url, headers=self.headers, timeout=30, json=payload)
+
+    def respond(self, prompt: str) -> str:
+        with model_call(self.name, self.model) as usage:
+            try:
+                response = self._post({
+                    'model': self.model, 'messages': [{'role': 'user', 'content': prompt}],
+                })
+                response.raise_for_status()
+                body = response.json()
+                if isinstance(body.get('usage'), dict):
+                    usage.update(body['usage'])
+                answer = body['choices'][0]['message']['content']
+                if not isinstance(answer, str) or not answer.strip():
+                    raise ValueError('Пустой ответ')
+                return answer.strip()
+            except (httpx.HTTPError, TypeError, ValueError, KeyError, IndexError, AttributeError):
+                raise ProviderError(f'Провайдер {self.name} не вернул корректный ответ') from None
+
+
+class GigaChatProvider(CompatibleProvider):
+    name = 'gigachat'
+    oauth_url = 'https://ngw.devices.sberbank.ru:9443/api/v2/oauth'
+
+    def __init__(self, key: str, *, model: str = 'GigaChat', scope: str = 'GIGACHAT_API_PERS',
+                 ca_file: str | None = None, client: httpx.Client | None = None) -> None:
+        if not key.strip():
+            raise ValueError('Для GigaChat задайте GIGACHAT_AUTH_KEY в окружении.')
+        super().__init__('https://api.giga.chat/v1', model, client=client)
+        self.key = key.strip()
+        self.scope = scope
+        self.ssl_context = ssl.create_default_context()
+        if ca_file:
+            self.ssl_context.load_verify_locations(ca_file)
+        self._lock = Lock()
+        self._token = ''
+        self._expires = 0.0
+
+    def _authorization(self, client, *, rejected: str = '') -> str:
+        with self._lock:
+            if self._token and self._token != rejected and self._expires - 30 > time.time():
+                return self._token
+            try:
+                response = client.post(self.oauth_url, data={'scope': self.scope}, headers={
+                    'Authorization': f'Basic {self.key}', 'RqUID': str(uuid4()), 'Accept': 'application/json',
+                })
+                response.raise_for_status()
+                body = response.json()
+                token, expiry = body['access_token'], float(body['expires_at'])
+                if not isinstance(token, str) or not token:
+                    raise ValueError('Пустой токен')
+                self._token = token
+                self._expires = expiry / 1000 if expiry > 10**11 else expiry
+                return token
+            except (httpx.HTTPError, KeyError, TypeError, ValueError):
+                raise ProviderError('Сбой OAuth GigaChat. Проверьте GIGACHAT_AUTH_KEY, scope и сертификаты.') from None
+
+    def _send(self, client, payload: dict):
+        token = self._authorization(client)
+        response = client.post(self.url, headers={'Authorization': f'Bearer {token}'}, json=payload)
+        if response.status_code == 401:
+            with model_call(self.name, self.model) as usage:
+                usage.update(prompt_tokens=0, completion_tokens=0)
+            token = self._authorization(client, rejected=token)
+            response = client.post(self.url, headers={'Authorization': f'Bearer {token}'}, json=payload)
+        return response
+
+    def _post(self, payload: dict):
+        if self.client:
+            return self._send(self.client, payload)
+        with httpx.Client(verify=self.ssl_context, timeout=30) as client:
+            return self._send(client, payload)
 
 
 def make_provider(name: str, settings: dict | None = None) -> TriageProvider:
@@ -312,6 +401,11 @@ def make_provider(name: str, settings: dict | None = None) -> TriageProvider:
                              model=settings.get('MODEL_NAME') or None)
     if name == 'claude':
         return _claude(settings)
+    if name == 'gigachat':
+        return GigaChatProvider(settings.get('GIGACHAT_AUTH_KEY') or '',
+                               model=settings.get('GIGACHAT_MODEL') or 'GigaChat',
+                               scope=settings.get('GIGACHAT_SCOPE') or 'GIGACHAT_API_PERS',
+                               ca_file=settings.get('GIGACHAT_CA_FILE') or None)
     if name == 'compatible':
         return CompatibleProvider(settings.get('MODEL_BASE_URL') or '',
                                   settings.get('MODEL_NAME') or '', settings.get('MODEL_API_KEY') or '')

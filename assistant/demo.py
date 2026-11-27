@@ -12,7 +12,7 @@ from uuid import uuid4
 from .bot import metrics_text
 from .profile_store import atomic_write
 from .protocols import parse_protocol
-from .service import DEMO_METRICS_DAY, DEMO_PLAN_DAY, Service
+from .service import Service
 from .settings import Settings
 
 OLD = 'дорожную карту'
@@ -45,17 +45,19 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False) -> No
     def show(text: str) -> None:
         print(text, flush=True)
 
-    def stage(hour: int, minute: int = 0, day=DEMO_PLAN_DAY) -> datetime:
-        return datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone)
-
     initial = Service(settings, settings.dataset_profile)
     zone = initial.profile.timezone
+    today = initial.today()
+
+    def stage(hour: int, minute: int = 0, day=today) -> datetime:
+        return datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone)
+
     clock = DemoClock(stage(8, 30))
     service = Service(settings, initial.profile.id, clock=clock)
     profile = service.profile
     title, excerpt = demo_summary(service.dataset)
     recurring = 'Сверить прогноз продаж SMB'
-    earlier = DEMO_PLAN_DAY - timedelta(days=1)
+    earlier = today - timedelta(days=1)
     closed = 'Согласовать набор показателей'
     history = f'Планирование SMB\n## Поручения\n- [ ] Алексей Новиков: {recurring}\n- [ ] Ольга Смирнова: {closed}'
     second = f'Итоги SMB\n## Поручения\n- [x] Ольга Смирнова: {closed}'
@@ -81,11 +83,11 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False) -> No
     ended = clock()
     show(f'11:00  Встреча завершена · {title}')
     sleep(pause)
-    tomorrow = DEMO_PLAN_DAY + timedelta(days=1)
+    tomorrow = today + timedelta(days=1)
     first = 'Подготовить сводку по требованиям'
     protocol = (f'{title}\n\n## Обсудили\n{excerpt}\n\n## Поручения\n'
                 f'- [ ] Алексей Новиков: {recurring}; срок: {tomorrow}\n'
-                f'- [ ] Анна Волкова: {first}; срок: {DEMO_PLAN_DAY}\n\n'
+                f'- [ ] Анна Волкова: {first}; срок: {today}\n\n'
                 f'Встреча: {tomorrow}T11:00 | {tomorrow}T11:30 | Сверка архитектуры')
     recipients = ('p04@company.example', 'p07@company.example')
     draft = service.stage_protocol('demo-architecture', protocol, ended, recipients)
@@ -106,9 +108,9 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False) -> No
 
     clock.advance(stage(16))
     with service.registry() as registry:
-        task = next((task for task in registry.assignments(DEMO_PLAN_DAY) if task.title == first), None)
+        task = next((task for task in registry.assignments(today) if task.title == first), None)
         if task:
-            registry.close(task.id, DEMO_PLAN_DAY)
+            registry.close(task.id, today)
     show(f'16:00  Контроль сроков · уведомлений в Outlook-очереди {service.remind()}.')
     sleep(pause)
 
@@ -121,9 +123,10 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False) -> No
     if not manual:
         show(f'       Черновик #{next_draft.id} оставлен на утверждение.')
     # Срез недели берёт оставшиеся письма из того же архива заказчика.
-    service.ingest(stage(23, 59, DEMO_METRICS_DAY))
+    end_of_replay = today + timedelta(days=3)
+    service.ingest(stage(23, 59, end_of_replay))
     show('\nСрез недели заказчика')
-    show(metrics_text(service.metrics()))
+    show(metrics_text(service.metrics(end_of_replay, since=earlier), legacy=True))
 
 
 def new_run(config: Settings) -> Settings:

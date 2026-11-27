@@ -16,6 +16,7 @@ from assistant.settings import Settings
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--env-file', type=Path, default=Path('.env'))
+    parser.add_argument('--summary-only', action='store_true', help='Не печатать названия событий календаря.')
     args = parser.parse_args()
     config = Settings(env_file=args.env_file).env()
     failed = False
@@ -48,8 +49,9 @@ def main() -> None:
             if len(events) == 3:
                 break
         print(f'CalDAV · ближайшие события (МСК), найдено: {len(events)}')
-        for event in events:
-            print(f'  {event.start:%d.%m.%Y %H:%M} · {event.title}')
+        if not args.summary_only:
+            for event in events:
+                print(f'  {event.start:%d.%m.%Y %H:%M} · {event.title}')
     except (ValueError, OSError) as exc:
         failed = True
         print(f'CalDAV · ошибка подключения ({type(exc).__name__})')

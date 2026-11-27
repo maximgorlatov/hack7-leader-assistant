@@ -2,7 +2,7 @@
 <section class="metrics" aria-label="Метрики недели">
 <article class="metric card"><h3>Освобождённое время</h3><strong>{{ '%g'|format(metrics.hours) }} ч</strong><p>Оценка за неделю по профилю</p></article>
 <article class="metric card"><h3>Письма без руководителя</h3><strong>{% if metrics.mail_percent is not none %}{{ '%g'|format(metrics.mail_percent) }}%{% else %}—{% endif %}</strong><p>{{ metrics.mail_autonomous }} из {{ metrics.mail_total }} обработанных</p></article>
-<article class="metric card"><h3>От встречи до протокола</h3><strong>{% if metrics.protocol_seconds is not none %}{{ '%g'|format(metrics.protocol_seconds) }} с{% else %}—{% endif %}</strong><p>Среднее до черновика · {{ metrics.protocols }} за неделю</p></article>
+<article class="metric card"><h3>От встречи до Telegram</h3><strong>{% if metrics.telegram_median is not none %}{{ '%g'|format(metrics.telegram_median) }} с{% else %}—{% endif %}</strong><p>Медиана доставленных протоколов · {{ metrics.telegram_protocols }} за неделю</p></article>
 <article class="metric card"><h3>Поручения с первого раза</h3><strong>{% if metrics.tasks.percent is not none %}{{ '%g'|format(metrics.tasks.percent) }}%{% else %}—{% endif %}</strong><p>{{ metrics.tasks.closed_first }} из {{ metrics.tasks.closed }} закрытых в реестре</p></article>
 </section>
 <div class="columns">

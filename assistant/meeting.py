@@ -28,9 +28,11 @@ from .delivery import ADDRESS
 from .memory import Memory
 from .meeting_promises import ADDRESSED, WRAPUP, answer_meeting_request
 from .meeting_dialog import Dialog
-from .meeting_protocol import Meeting, finalize
-from .meeting_services import SAMPLE_RATE, Deepgram, Segment, Voice
+from .meeting_protocol import AGENT, Meeting, finalize
+from .meeting_services import SAMPLE_RATE, Deepgram, Segment, Voice, wav_sink
 from .meeting_wrapup import compose_wrapup
+from .model_usage import track
+from .providers import make_provider
 from .profile import load_profile
 from .profile_store import atomic_write
 from .protocols import parse_protocol
@@ -47,7 +49,10 @@ LEAVE = re.compile(r'^(?:(?:Покинуть|Завершить) (?:видеов
                    r'Выйти из (?:видеовстречи|встречи|звонка)|Положить трубку)$', re.I)
 ROOM_ERROR = re.compile(r'^(?:Такого звонка нет|Такой встречи нет|Звонок заверш[её]н|Встреча завершена|'
                         r'Видеовстреча завершена|Не удалось подключиться|Вам отказано в доступе)$', re.I)
-WAKE_WORD = re.compile(r'(агент|помощник)', re.I)
+WAKE_WORD = re.compile(r'\bагент\b', re.I)
+AVATAR_NAME = 'ИИ-агент Ивана Петрова'
+LEADER_NAME = 'Ивана Петрова'
+THINKING = 'Секунду, подумаю.'
 REFERENCES = re.compile(r'\s+⟨s\d+(?:, s\d+)*⟩')
 ENABLE_MICROPHONE = re.compile(r'^Включить микрофон$', re.I)
 ENABLE_CAMERA = re.compile(r'^Включить камеру$', re.I)
@@ -127,6 +132,7 @@ async def join_room(page: Page, args, name: str, stopped: asyncio.Event) -> None
                 candidate = frame.get_by_text('Подключиться', exact=True)
                 if await candidate.count() and await candidate.first.is_visible():
                     prejoin = candidate.first
+                    break
         if prejoin is None and await leave_control(page):
             try:
                 status = await media_frame(page).evaluate('() => window.meetingMedia && window.meetingMedia.status()')
@@ -135,36 +141,28 @@ async def join_room(page: Page, args, name: str, stopped: asyncio.Event) -> None
             if status and status.get('connected'):
                 await media_frame(page).evaluate('() => window.meetingMedia.ready()')
                 return
-        if prejoin is not None and not args.manual_join and time.monotonic() >= click_after:
-            try:
-                await prejoin.click(timeout=2000)
-            except BrowserError:
-                if page.is_closed():
-                    raise
-            click_after = time.monotonic() + 2.5
-            await asyncio.sleep(0.25)
-            continue
         if error := await visible((page.get_by_text(ROOM_ERROR),)):
             raise RuntimeError(f'Телемост: {await error.inner_text()}')
         if args.manual_join or time.monotonic() < click_after:
             await asyncio.sleep(0.25)
             continue
-        name_field = await visible((
-            page.get_by_role('textbox', name=re.compile(r'имя|как вас зовут', re.I)),
-            page.get_by_placeholder(re.compile(r'имя|гость', re.I)),
-            page.locator('input[autocomplete="name"], input[name="name"], input[value="Гость"]'),
-        ))
-        if name_field and await name_field.is_editable() and await name_field.input_value() != name:
-            await name_field.fill(name, timeout=2000)
-        control = await visible((*buttons(page, CONTINUE), *buttons(page, JOIN)))
-        if control and await control.is_enabled():
-            try:
-                await control.click(timeout=1800)
-            except BrowserError:
-                # Telemost can replace the pre-join controls during device setup.
-                if page.is_closed():
-                    raise
-            click_after = time.monotonic() + 1.8
+        try:
+            scopes = (frame, page) if prejoin is not None else (page,)
+            name_field = await visible(locator for scope in scopes for locator in (
+                scope.get_by_role('textbox', name=re.compile(r'имя|как вас зовут', re.I)),
+                scope.get_by_placeholder(re.compile(r'имя|гость', re.I)),
+                scope.locator('input[autocomplete="name"], input[name="name"], input[value="Гость"]'),
+            ))
+            if name_field and await name_field.is_editable() and await name_field.input_value() != name:
+                await name_field.fill(name, timeout=2000)
+            control = prejoin or await visible((*buttons(page, CONTINUE), *buttons(page, JOIN)))
+            if control and await control.is_enabled():
+                await control.click(timeout=2000)
+                click_after = time.monotonic() + 2.5
+        except BrowserError:
+            # Telemost can replace the pre-join controls during device setup.
+            if page.is_closed():
+                raise
         await asyncio.sleep(0.25)
     raise RuntimeError('Вход остановлен или истёк таймаут. Для ручного входа используйте --headed --manual-join.')
 
@@ -202,20 +200,12 @@ class Stop:
 
 class Turn:
     def __init__(self) -> None:
-        self.heard = False
-        self.addressed = False
         self.ignore_until = 0.0
         self.requests: deque[str] = deque(maxlen=8)
         self.pending: list[Segment] = []
 
-    def hear(self, text: str) -> None:
-        if time.monotonic() >= self.ignore_until:
-            self.heard = True
-            self.addressed |= bool(WAKE_WORD.search(text))
-
     def start_speaking(self) -> None:
         self.ignore_until = float('inf')
-        self.heard = self.addressed = False
 
     def end_speaking(self) -> None:
         self.ignore_until = time.monotonic() + 0.8
@@ -230,7 +220,7 @@ class Turn:
             self.requests.append(match[1])
 
 
-def prepare(args, meeting: Meeting, leader: str) -> list[bytes]:
+def prepare(args, meeting: Meeting, leader: str) -> list[tuple[str, bytes]]:
     with Memory(args.memory_db, HashEmbeddings()) as memory:
         questions = memory.for_profile(meeting.profile_id).prep_questions(
             meeting.title, before=date.fromisoformat(meeting.day),
@@ -243,14 +233,14 @@ def prepare(args, meeting: Meeting, leader: str) -> list[bytes]:
     texts = [REFERENCES.sub('', q.question) for q in questions]
     # Живой диалог: сразу задаём только первый вопрос, остальные помощник задаёт по ходу разговора.
     args.dialog_agenda = texts[1:]
-    args.dialog_said = [greeting, *texts[:1]]
-    args.filler_clip = voice.say('Секунду, подумаю.')
-    return [voice.say(text) for text in [greeting, *texts[:1]]]
+    args.opening_question = next(iter(texts), None)
+    args.filler_clip = voice.say(THINKING)
+    return [(text, voice.say(text)) for text in [greeting, *texts[:1]]]
 
 
 async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
-                        turn: Turn, clips: list[bytes], service: Service,
-                        meeting: Meeting, folder: Path) -> str | None:
+                        turn: Turn, clips: list[tuple[str, bytes]], service: Service,
+                        meeting: Meeting, folder: Path, agent_segments: list[Segment]) -> str | None:
     started = time.monotonic()
     deadline = started + args.seconds if args.seconds else float('inf')
     absent_at = None
@@ -262,35 +252,47 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
     wrapped = False
     recorded_lines = 0
 
-    async def play(clip: bytes) -> None:
+    dialog = Dialog(meeting.title, args.leader, date.fromisoformat(meeting.day),
+                    list(getattr(args, 'dialog_agenda', [])), provider=getattr(args, 'dialog_provider', None))
+    filler = getattr(args, 'filler_clip', None)
+
+    def log_speech(speaker: str, text: str) -> None:
+        with (folder / 'dialog.txt').open('a', encoding='utf-8') as log:
+            log.write(f'{speaker}: {" ".join(text.split())}\n')
+
+    async def play(text: str, clip: bytes, *, filler: bool = False) -> None:
         nonlocal recorded_lines
         recorded_lines += 1
         atomic_write(folder / f'avatar-{recorded_lines:04d}.wav', clip)
+        start = stt.recorded_bytes / (2 * SAMPLE_RATE)
         await speak(page, clip)
-
-    dialog = Dialog(meeting.title, getattr(args, 'leader', None) or 'руководителя',
-                    date.fromisoformat(meeting.day), list(getattr(args, 'dialog_agenda', [])))
-    for line in getattr(args, 'dialog_said', []):
-        dialog.said(line)
-    filler = getattr(args, 'filler_clip', None)
+        end = stt.recorded_bytes / (2 * SAMPLE_RATE)
+        log_speech(AGENT, text)
+        agent_segments.append(Segment(AGENT, start, end, ' '.join(text.split())))
+        if not filler:
+            dialog.said(text)
 
     async def converse(utterance: str) -> None:
         started_at = time.monotonic()
-        thinking = asyncio.create_task(asyncio.to_thread(dialog.reply, utterance))
-        done, _ = await asyncio.wait({thinking}, timeout=2.5)
-        if not done and filler:
-            await play(filler)
+        dialog.today = service.today()
+        with track(service, 'meeting', folder.name):
+            thinking = asyncio.create_task(asyncio.to_thread(dialog.reply, utterance))
         try:
-            phrase = await thinking
-        except Exception as exc:  # noqa: BLE001 — встреча не должна падать из-за модели
-            print(f'Диалог: ответ недоступен ({type(exc).__name__}: {exc})', flush=True)
-            phrase = 'Простите, не расслышал. Повторите, пожалуйста.'
+            done, _ = await asyncio.wait({thinking}, timeout=2.5)
+            if not done and filler:
+                await play(THINKING, filler, filler=True)
+            try:
+                phrase = await thinking
+            except Exception as exc:  # noqa: BLE001 — встреча не должна падать из-за модели
+                print(f'Диалог: ответ недоступен ({type(exc).__name__})', flush=True)
+                phrase = 'Простите, не расслышал. Повторите, пожалуйста.'
+        finally:
+            if not thinking.done():
+                thinking.cancel()
+                await asyncio.gather(thinking, return_exceptions=True)
         print(f'Ответ за {time.monotonic() - started_at:.1f} с: {phrase or "(молчу)"}', flush=True)
         if phrase:
-            dialog.said(phrase)
-            with (folder / 'dialog.txt').open('a', encoding='utf-8') as log:
-                log.write(f'Участник: {utterance}\nАгент: {phrase}\n')
-            await play(await asyncio.to_thread(Voice(args.piper_model).say, phrase))
+            await play(phrase, await asyncio.to_thread(Voice(args.piper_model).say, phrase))
 
     async def respond(request: str) -> None:
         if WRAPUP.fullmatch(request):
@@ -308,7 +310,7 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
                 phrase = 'Устный итог недоступен. Запись встречи продолжается.'
         else:
             phrase = await asyncio.to_thread(answer_meeting_request, service, folder.name, request)
-        await play(await asyncio.to_thread(Voice(args.piper_model).say, phrase))
+        await play(phrase, await asyncio.to_thread(Voice(args.piper_model).say, phrase))
 
     try:
         while not stop.event.is_set():
@@ -343,9 +345,7 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
                 speech = None
                 turn.end_speaking()
                 question_at = time.monotonic() + 0.3
-            quiet_ms = min(950, args.pause * 1000) if turn.addressed else args.pause * 1000
             first = spoken == 0
-            ask = turn.heard and now >= question_at and status['quietMs'] >= quiet_ms
             tail_text = turn.pending[-1].text.rstrip() if turn.pending else ''
             # Дослушиваем: законченная фраза — 1,8 с тишины, оборванная — 3,5 с.
             pending_quiet = status['quietMs'] >= (1800 if tail_text.endswith(('.', '?', '!')) else 3500)
@@ -356,11 +356,12 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
                 utterance = ' '.join(seg.text for seg in segments)
                 last_said = dialog.history_said[-1] if dialog.history_said else ''
                 # Отвечает, если обратились по имени, или это первый ответ на его вопрос повестки.
-                to_me = bool(WAKE_WORD.search(utterance)) or (last_said in getattr(args, 'dialog_said', [])[1:])
+                to_me = bool(WAKE_WORD.search(utterance)) or last_said == getattr(args, 'opening_question', None)
                 print(f'Слышу{" (мне)" if to_me else ""}: {utterance}', flush=True)
                 if not to_me:
                     dialog.history_said.append('')
                     continue
+                log_speech('Участник', utterance)
                 request = next((r for r in reversed(turn.requests)), None)
                 turn.requests.clear()
                 command = request and (WRAPUP.fullmatch(request) or re.match(r'(напомни|какой срок|когда срок)', request, re.I))
@@ -373,19 +374,10 @@ async def watch_meeting(page: Page, args, stop: Stop, stt: Deepgram,
                 else:
                     clips.clear()
                     speech = asyncio.create_task(converse(utterance))
-            elif False and not speech and status['sendingAudio'] and turn.requests and ask:
-                request = turn.requests.popleft()
-                is_wrapup = WRAPUP.fullmatch(request) is not None
-                if not is_wrapup or not wrapped:
-                    if is_wrapup:
-                        wrapped = True
-                        clips.clear()
-                    turn.start_speaking()
-                    speech = asyncio.create_task(respond(request))
             elif clips and not speech and status['sendingAudio'] and (first or now >= question_at):
                 print('Озвучиваю представление' if first else f'Озвучиваю вопрос {spoken}', flush=True)
                 turn.start_speaking()
-                speech = asyncio.create_task(play(clips.pop(0)))
+                speech = asyncio.create_task(play(*clips.pop(0)))
                 spoken += 1
             try:
                 await asyncio.wait_for(stop.event.wait(), timeout=0.2)
@@ -423,7 +415,7 @@ async def disconnect(page: Page) -> None:
                 raise
 
 
-async def record(page: Page, args, stop: Stop, meeting: Meeting, clips: list[bytes],
+async def record(page: Page, args, stop: Stop, meeting: Meeting, clips: list[tuple[str, bytes]],
                  stt: Deepgram, turn: Turn, service: Service) -> None:
     await page.context.expose_binding(
         'meetingPCM',
@@ -433,10 +425,11 @@ async def record(page: Page, args, stop: Stop, meeting: Meeting, clips: list[byt
     print('Бот вошёл в Телемост', flush=True)
     folder = meeting.recording_folder(args.output)
     error = None
+    agent_segments = []
     try:
-        with wave.open(str(folder / 'recording.wav'), 'wb') as wav:
+        with (folder / 'recording.wav').open('wb') as audio, wave.open(audio, 'wb') as wav:
             wav.setparams((1, 2, SAMPLE_RATE, 0, 'NONE', 'not compressed'))
-            stt.record = wav.writeframesraw
+            stt.record = wav_sink(wav, audio)
             async with AsyncExitStack() as stack:
                 connected = False
                 try:
@@ -448,7 +441,8 @@ async def record(page: Page, args, stop: Stop, meeting: Meeting, clips: list[byt
                         connected = True
                     except (OSError, TimeoutError, RuntimeError, WebSocketException) as exc:
                         stt.error = stt.error or f'Deepgram недоступен ({type(exc).__name__})'
-                    error = await watch_meeting(page, args, stop, stt, turn, clips, service, meeting, folder)
+                    error = await watch_meeting(page, args, stop, stt, turn, clips, service, meeting, folder,
+                                                agent_segments)
                 except BrowserError:
                     if not page.is_closed():
                         error = 'Chromium потерял доступ к звуку встречи'
@@ -457,18 +451,19 @@ async def record(page: Page, args, stop: Stop, meeting: Meeting, clips: list[byt
                     await stop_capture(page)
                     await asyncio.gather(disconnect(page), *([stt.finish()] if connected else []))
     finally:
+        stt.record = None
         error = error or stt.error
-        if not stt.audio_bytes:
+        if not stt.recorded_bytes:
             error = error or 'Входящего звука WebRTC не было'
         if not stt.segments:
             error = error or 'Deepgram не вернул распознанных реплик'
         elapsed = time.monotonic() - (stop.at or time.monotonic())
-        meeting.save_transcript(args.output, stt.segments, error=error, folder=folder,
+        meeting.save_transcript(args.output, [*stt.segments, *agent_segments], error=error, folder=folder,
                                 ended_at=datetime.now(UTC) - timedelta(seconds=max(elapsed, 0)))
     print(f'Диаризованных фрагментов: {len(stt.segments)}. Расшифровка: {folder / "transcript.json"}', flush=True)
     if error:
         raise RuntimeError(error)
-    output = await asyncio.to_thread(finalize, folder, ended_at=stop.at)
+    output = await asyncio.to_thread(finalize, folder, ended_at=stop.at, service=service)
     print(f'Протокол: {output}\nЗаявка Telegram: {folder / "telegram-approval.json"}', flush=True)
 
 
@@ -506,14 +501,17 @@ async def browser_run(args) -> None:
         settings = Settings.load(demo=args.demo)
         service = Service(settings, load_profile(args.profile).id if args.profile else settings.dataset_profile)
         profile = service.profile
-        today = datetime.now(profile.timezone).date()
+        config = settings.env()
+        if config.get('MODEL_PROVIDER') in ('gigachat', 'compatible'):
+            args.dialog_provider = make_provider(config['MODEL_PROVIDER'], config)
+        today = service.today()
         args.output = args.output or settings.meeting_output
         meeting = Meeting(profile.id, args.title, today.isoformat(), tuple(dict.fromkeys(args.recipient)), args.demo)
-        stt = Deepgram(on_speech=turn.hear, on_final=turn.final, keyterms=args.keyterm,
+        stt = Deepgram(on_final=turn.final, keyterms=args.keyterm,
                        api_key=settings.env().get('DEEPGRAM_API_KEY'))
-        leader = args.leader or ('Ивана' if profile.name.split()[0] == 'Иван' else 'руководителя')
+        args.leader = args.leader or (LEADER_NAME if profile.name == 'Иван Петров' else 'руководителя')
         try:
-            clips = await asyncio.to_thread(prepare, args, meeting, leader)
+            clips = await asyncio.to_thread(prepare, args, meeting, args.leader)
         except (RuntimeError, OSError, ValueError) as exc:
             print(f'Вопросы и приветствие недоступны ({type(exc).__name__})', flush=True)
             clips = []
@@ -561,10 +559,10 @@ def add_browser_args(parser: argparse.ArgumentParser, *, name: str) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description='ИИ-помощник на встрече в Яндекс Телемосте')
+    parser = argparse.ArgumentParser(description='ИИ-агент на встрече в Яндекс Телемосте')
     commands = parser.add_subparsers(dest='command', required=True)
     run = commands.add_parser('run', help='Войти, озвучить вопросы и подготовить протокол')
-    add_browser_args(run, name='ИИ-помощник')
+    add_browser_args(run, name=AVATAR_NAME)
     run.add_argument('--profile', type=Path, help='Файл профиля из настроенного каталога')
     run.add_argument('--demo', action='store_true', help='Сохранять обещания и протокол в демо-состояние')
     run.add_argument('--recipient', action='append', default=[], help='Email участника для рассылки протокола')
@@ -611,7 +609,9 @@ def main() -> int:
                 if index == 0:
                     args.wav.write_bytes(wav)
         elif args.command == 'finalize':
-            print(finalize(args.folder))
+            meeting = json.loads((args.folder / 'transcript.json').read_text(encoding='utf-8'))['meeting']
+            service = Service(Settings.load(demo=meeting.get('demo', False)), meeting['profile_id'])
+            print(finalize(args.folder, service=service))
         else:
             asyncio.run(browser_run(args))
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, BrowserError, WebSocketException) as exc:

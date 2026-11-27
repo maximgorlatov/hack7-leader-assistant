@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
+from .dates import relative_day
 from .memory import BULLET, CHECKBOX, OPEN_SECTION, TASK_SECTION, Source, meeting_date
 from .models import DATASET, normalize
 
@@ -62,6 +63,8 @@ class Protocol:
 
 def _due(text: str, explicit: str | None, day: date | None) -> tuple[date | None, str | None]:
     normalized = normalize(text)
+    if explicit and day and (due := relative_day(normalize(explicit), day)):
+        return due, explicit
     marker = re.search(r'\b(?:до|к|срок|не позднее)\s+(?=\d|конца месяца)', normalized)
     value = normalize(explicit) if explicit else normalized[marker.end():] if marker else normalized
     full_dates = _DATE.findall(value)

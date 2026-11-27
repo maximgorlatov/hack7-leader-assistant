@@ -4,15 +4,18 @@ from datetime import date
 
 from assistant.day import run_day
 from assistant.embeddings import HashEmbeddings
-from assistant.metrics import DEMO_DAY, main
+from assistant.metrics import main
 from assistant.models import DATASET, DEFAULT_PROFILE
 from assistant.profile import load_profile
 from assistant.protocols import parse_protocol
 from assistant.registry import Registry
 
+SNAPSHOT_DAY = date(2026, 12, 8)
+
 
 def test_metrics_cli_prints_and_exports_real_dataset(tmp_path, monkeypatch, capsys):
     output = tmp_path / 'panel.json'
+    monkeypatch.setattr('assistant.metrics.moscow_today', lambda: date(2026, 11, 27))
     monkeypatch.setattr(sys, 'argv', ['assistant.metrics', '--json', str(output)])
     assert main() == 0
     result = json.loads(output.read_text(encoding='utf-8'))
@@ -28,7 +31,7 @@ def test_metrics_cli_prints_and_exports_real_dataset(tmp_path, monkeypatch, caps
 
 
 def test_video_day_runs_all_stages_with_simulated_closure():
-    out, metrics = run_day(DATASET, load_profile(DEFAULT_PROFILE), DEMO_DAY)
+    out, metrics = run_day(DATASET, load_profile(DEFAULT_PROFILE), SNAPSHOT_DAY)
     stages = ['08:30 · Утренний план', '09:00 · Разбор почты', '11:00 · Встреча',
               '11:15 · Руководитель утвердил', '11:16 · Рассылка', '16:00 · Контроль сроков',
               '17:00 · Метрики']
@@ -50,7 +53,8 @@ def test_metrics_compares_persisted_closures_on_two_dates(tmp_path, monkeypatch)
         task_id, = registry.approve(protocol)
         registry.close(task_id, date(2026, 12, 8))
     monkeypatch.setattr(sys, 'argv', ['assistant.metrics', '--registry', str(database),
-                                    '--before-date', '2026-12-07', '--json', str(output)])
+                                    '--before-date', '2026-12-07', '--today', '2026-12-08',
+                                    '--json', str(output)])
     assert main() == 0
     closure = json.loads(output.read_text(encoding='utf-8'))['first_meeting_closure']
     assert closure['before']['closed'] == 0

@@ -52,6 +52,19 @@ class TimeAssumptions:
     minutes_per_meeting: int = 30
     minutes_per_protocol: int = 15
     delegated_meetings_per_week: int = 0
+    minutes_per_plan: int = 10
+    minutes_per_reminder: int = 3
+    employee_hour_rub: int = 0
+
+
+@dataclass(frozen=True)
+class CalendarProtection:
+    strategy_minutes: int = 0
+    one_on_one_minutes: int = 0
+    employees: tuple[str, ...] = ()
+    briefing_before_minutes: int = 15
+    work_start: time = time(9)
+    work_end: time = time(18)
 
 
 @dataclass(frozen=True)
@@ -80,6 +93,9 @@ class Profile:
     autonomy_threshold: int = 10
     meeting_promises: tuple[str, ...] = ()
     telegram_users: tuple[int, ...] = ()
+    telegram_chat: int | None = None
+    calendar_protection: CalendarProtection = CalendarProtection()
+    require_expense_confirmation: bool = False
 
 
 def _nonnegative_int(value: object, field: str, maximum: int) -> int:
@@ -231,7 +247,31 @@ def profile_from_data(data: dict) -> Profile:
     telegram_users = data.get('telegram_users', [])
     if not isinstance(telegram_users, list) or any(type(user) is not int or user <= 0 for user in telegram_users):
         raise ValueError('telegram_users: укажите список положительных Telegram user_id.')
+    telegram_chat = data.get('telegram_chat')
+    if telegram_chat is not None:
+        if not _nonnegative_int(telegram_chat, 'telegram_chat', 2**52 - 1):
+            raise ValueError('Укажите положительный ID личного чата Telegram.')
+    protection = data.get('calendar_protection', {})
+    if not isinstance(protection, dict):
+        raise ValueError('calendar_protection: ожидается словарь')
+    work_start = _clock(protection.get('work_start', '09:00'))
+    work_end = _clock(protection.get('work_end', '18:00'))
+    if work_start >= work_end:
+        raise ValueError('Начало рабочего дня должно быть раньше конца.')
+    strict_expenses = authority.get('require_expense_confirmation', False)
+    if type(strict_expenses) is not bool:
+        raise ValueError('require_expense_confirmation: ожидается true или false')
     return Profile(
+        telegram_chat=telegram_chat,
+        require_expense_confirmation=strict_expenses,
+        calendar_protection=CalendarProtection(
+            strategy_minutes=_nonnegative_int(protection.get('strategy_minutes', 0), 'strategy_minutes', 2400),
+            one_on_one_minutes=_nonnegative_int(protection.get('one_on_one_minutes', 0), 'one_on_one_minutes', 2400),
+            employees=_strings(protection.get('employees', []), 'calendar_protection.employees'),
+            briefing_before_minutes=_nonnegative_int(protection.get('briefing_before_minutes', 15),
+                                                    'briefing_before_minutes', 1440),
+            work_start=work_start, work_end=work_end,
+        ),
         id=_required(data, 'id'),
         name=_required(data, 'name'),
         goals=_strings(data.get('goals', []), 'goals'),
@@ -260,7 +300,7 @@ def profile_from_data(data: dict) -> Profile:
         vip_senders=_strings(data.get('vip_senders', []), 'vip_senders'),
         always_ask=_strings(data.get('always_ask', []), 'always_ask'),
         time_assumptions=TimeAssumptions(**{
-            key: _nonnegative_int(estimates.get(key, default), key, 1440)
+            key: _nonnegative_int(estimates.get(key, default), key, 1_000_000 if key == 'employee_hour_rub' else 1440)
             for key, default in vars(defaults).items()
         }),
     )

@@ -203,7 +203,8 @@ class Triage:
         return None
 
     def _expense_amount(self, email: Email, role: str) -> int | None:
-        if not self.profile.expense_limit_rub or category_key(email.category) not in EXPENSE_CATEGORIES:
+        if (self.profile.require_expense_confirmation or not self.profile.expense_limit_rub
+                or category_key(email.category) not in EXPENSE_CATEGORIES):
             return None
         local_part, _, domain = email.from_email.casefold().partition('@')
         if (normalize(role) in INTERNAL_ROLES and domain == 'company.example'

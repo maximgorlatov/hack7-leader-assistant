@@ -65,7 +65,15 @@ routing_rules:
   - categories: [приглашение]
     action: игнорировать
     reason: Неприоритетное приглашение.
+calendar_protection:
+  strategy_minutes: 180
+  one_on_one_minutes: 60
+  employees: [p02, p06]
+  briefing_before_minutes: 15
 time_assumptions:
+  minutes_per_plan: 10
+  minutes_per_reminder: 3
+  employee_hour_rub: 2000
   minutes_per_email: 2
   minutes_per_meeting: 30
   minutes_per_protocol: 15

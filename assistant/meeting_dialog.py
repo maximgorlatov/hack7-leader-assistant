@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from datetime import date
 
 from .meeting_services import gemini_json, model_method
+from .model_usage import model_call
+from .providers import ChatProvider
 
 WEEKDAYS = ('понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота', 'воскресенье')
 MONTHS = ('января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа',
@@ -36,6 +38,7 @@ class Dialog:
     history: list[tuple[str, str]] = field(default_factory=list)
 
     history_said: list[str] = field(default_factory=list)
+    provider: ChatProvider | None = field(default=None, repr=False)
 
     def said(self, text: str) -> None:
         self.history.append(('Агент (ты)', text))
@@ -73,11 +76,14 @@ class Dialog:
 
     def reply(self, utterance: str) -> str:
         system, prompt = self.system(), self.prompt(utterance)
-        try:
-            data = _gemini(system, prompt)
-        except (RuntimeError, OSError, ValueError, KeyError, TypeError, TimeoutError) as exc:
-            print(f'Диалог: Gemini недоступен ({type(exc).__name__}), отвечает Claude', flush=True)
-            data = _claude(system, prompt)
+        if self.provider is not None:
+            data = _parse(self.provider.respond(f'{system}\n\n{prompt}'))
+        else:
+            try:
+                data = _gemini(system, prompt)
+            except (RuntimeError, OSError, ValueError, KeyError, TypeError, TimeoutError) as exc:
+                print(f'Диалог: Gemini недоступен ({type(exc).__name__}), отвечает Claude', flush=True)
+                data = _claude(system, prompt)
         text = ' '.join(str(data.get('reply') or '').split())
         if data.get('asked_next') and self.agenda:
             self.agenda.pop(0)
@@ -95,12 +101,14 @@ def _parse(text: str) -> dict:
 
 def _gemini(system: str, prompt: str) -> dict:
     model = os.environ.get('GEMINI_DIALOG_MODEL', 'gemini-3.5-flash-lite')
-    response = gemini_json(model_method(model), {
-        'systemInstruction': {'parts': [{'text': system}]},
-        'contents': [{'role': 'user', 'parts': [{'text': prompt}]}],
-        'generationConfig': {'responseMimeType': 'application/json', 'responseJsonSchema': _SCHEMA,
-                             'thinkingConfig': {'thinkingLevel': 'MINIMAL'}},
-    }, timeout=8)
+    with model_call('gemini', model) as usage:
+        response = gemini_json(model_method(model), {
+            'systemInstruction': {'parts': [{'text': system}]},
+            'contents': [{'role': 'user', 'parts': [{'text': prompt}]}],
+            'generationConfig': {'responseMimeType': 'application/json', 'responseJsonSchema': _SCHEMA,
+                                 'thinkingConfig': {'thinkingLevel': 'MINIMAL'}},
+        }, timeout=8)
+        usage.update(response.get('usageMetadata') or {})
     parts = response['candidates'][0]['content']['parts']
     return _parse(''.join(p['text'] for p in parts if 'text' in p and not p.get('thought')))
 

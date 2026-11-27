@@ -12,7 +12,10 @@
 <div class="grid">
 <label>Имя<input name="name" value="{{ data.name }}" required></label>
 {% if create %}<label>ID профиля<input name="id" value="{{ current_id }}" pattern="[a-z][a-z0-9_\-]{0,39}" placeholder="elena_ops" required></label>{% endif %}
+<label>Личный ID Telegram <small>Отправьте /id в личном чате с ботом, после сохранения отправьте /start</small><input name="telegram_chat" inputmode="numeric" pattern="[0-9]+" value="{{ data.telegram_chat or '' }}"></label>
 <label>Часовой пояс IANA<input name="timezone" value="{{ data.timezone|default('Europe/Moscow') }}" required></label>
+<label>Время утреннего плана<input name="morning" type="time" value="{{ data.rhythm.morning }}" required></label>
+<label>День и время недельного отчёта<input name="weekly" value="{{ data.rhythm.weekly }}" placeholder="Пятница, 17:00" required></label>
 <label>Приоритеты <small>Один на строку</small><textarea name="goals" rows="4">{{ data.goals|default([])|join('\n') }}</textarea></label>
 <label>Стиль общения<textarea name="style" rows="4">{{ data.style }}</textarea></label>
 </div>
@@ -28,7 +31,15 @@
 </div>
 </section>
 <section class="card stack">
-<h2>Часы стратегии</h2>
+<h2>Защита времени</h2>
+{% set protection = data.calendar_protection|default({}) %}
+<div class="grid">
+<label>Стратегия, минут в неделю<input name="strategy_minutes" type="number" min="0" max="2400" value="{{ protection.strategy_minutes|default(0) }}" required></label>
+<label>1:1, минут в неделю на команду<input name="one_on_one_minutes" type="number" min="0" max="2400" value="{{ protection.one_on_one_minutes|default(0) }}" required></label>
+<label>Сотрудники для 1:1 <small>Имя, ID или email, по одному на строку</small><textarea name="employees">{{ protection.employees|default([])|join('
+') }}</textarea></label>
+<label>Присылать сводку за N минут<input name="briefing_before_minutes" type="number" min="0" max="1440" value="{{ protection.briefing_before_minutes|default(15) }}" required></label>
+</div>
 {% for slot in data.protected_slots %}
 {% set i = loop.index0 %}
 <fieldset class="stack"><legend>{{ slot.title|default('Добавить блок', true) }}</legend>
@@ -47,11 +58,11 @@
 <section class="card stack">
 <h2>Допущения для метрик</h2>
 <div class="grid">
-{% for key,label in assumption_labels.items() %}<label>{{ label }}<input name="{{ key }}" type="number" min="0" max="1440" value="{{ data.time_assumptions[key] }}" required></label>{% endfor %}
+{% for key,label in assumption_labels.items() %}<label>{{ label }}<input name="{{ key }}" type="number" min="0" max="{{ 1000000 if key == 'employee_hour_rub' else 1440 }}" value="{{ data.time_assumptions[key] }}" required></label>{% endfor %}
 </div>
 </section>
 <div class="actions"><button class="primary">{% if create %}Создать профиль{% else %}Сохранить профиль{% endif %}</button></div>
-{% if create %}<p class="muted">Для уведомлений в Telegram добавьте личный chat_id и ID профиля в TELEGRAM_CHATS в .env.</p>{% endif %}
+
 </form>
 </div>
 {% endblock %}

@@ -231,13 +231,14 @@ class Recordings:
         lines = []
         for segment in data['segments']:
             minutes, seconds = divmod(int(segment['start']), 60)
-            speaker = 'Спикер' if segment['speaker'] is None else f"Спикер {segment['speaker'] + 1}"
+            speaker = segment['speaker']
+            speaker = f'Спикер {speaker + 1}' if isinstance(speaker, int) else speaker or 'Спикер'
             lines.append(f"{minutes:02d}:{seconds:02d} · {speaker} · {segment['text']}")
         atomic_write(transcript_text, '\n'.join(lines) + '\n')
         with self.service.chat_memory() as memory:
             memory.index_recording(self.service.profile, transcript_text, meeting.title, day)
         elapsed = (self.service.clock() - ended_at).total_seconds()
-        summary = finalize(folder, ended_at=time.monotonic() - elapsed)
+        summary = finalize(folder, ended_at=time.monotonic() - elapsed, service=self.service)
         self.service.stage_protocol(f'{RECORDING_SOURCE_PREFIX}{folder.name}',
                                     summary.read_text(encoding='utf-8') + '\nВстреча записывалась.\n',
                                     ended_at, meeting.recipients)

@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import logging
 import re
+from uuid import uuid4
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from html import escape
 from typing import TYPE_CHECKING, overload
 
 from .models import normalize
+from .model_usage import track
 from .providers import ChatProvider, ClaudeProvider, ProviderError
 from .service import ChatAction, Service
 
@@ -209,10 +211,11 @@ def answer_question(service: Service, question: str, providers: tuple[ChatProvid
 
 def answer_question(service: Service, question: str, providers: tuple[ChatProvider, ...], *,
                     agent: AgentOptions | None = None) -> ChatReply | AgentReply:
-    if agent is not None:
-        from .agent import answer_with_agent
-        return answer_with_agent(service, question, providers, agent, fallback=_answer_once)
-    return _answer_once(service, question, providers)
+    with track(service, 'chat', uuid4().hex):
+        if agent is not None:
+            from .agent import answer_with_agent
+            return answer_with_agent(service, question, providers, agent, fallback=_answer_once)
+        return _answer_once(service, question, providers)
 
 
 def _answer_once(

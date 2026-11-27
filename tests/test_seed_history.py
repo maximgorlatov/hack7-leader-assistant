@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import Counter
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
@@ -15,10 +16,11 @@ from assistant.bot import build_application
 from assistant.service import Service
 from assistant.settings import Settings
 from assistant.topics import Workspace
-from seed_history import TODAY, copy_preview, seed
+from seed_history import PreviewBot, copy_preview, seed
 
 CHAT = -1005648705315
-LEADER = {'id': 123, 'first_name': 'Максим', 'is_bot': False}
+TODAY = date(2026, 12, 8)
+LEADER = {'id': 123, 'first_name': 'Иван', 'is_bot': False}
 BOT = {'id': 999, 'first_name': 'Помощник', 'username': 'fixture_bot', 'is_bot': True}
 PLAN = 100
 
@@ -87,6 +89,7 @@ def run_async(coroutine):
 
 @pytest.fixture
 def configured(tmp_path, monkeypatch):
+    monkeypatch.setattr('assistant.service._now', lambda: datetime(2026, 12, 8, 9, tzinfo=UTC))
     state = tmp_path / 'demo'
     state.mkdir()
     (state / 'active-run').write_text('run-0123456789ab')
@@ -278,3 +281,22 @@ def test_preview_uses_copy_and_refuses_missing_real_plan(configured, tmp_path):
     with original.database() as db:
         assert db.execute('SELECT count(*) FROM mail_items').fetchone()[0] == before
     assert not list(workspace.plan_path.parent.glob('seed-history-*.json'))
+
+
+def test_seed_uses_moscow_date_and_rebases_the_entire_scenario(configured, tmp_path, monkeypatch, capsys):
+    settings, workspace, _ = configured
+    monkeypatch.setattr('assistant.service._now', lambda: datetime(2026, 11, 26, 21, 5, tzinfo=UTC))
+    service = Service(settings, 'p01')
+    assert service.today() == date(2026, 11, 27)
+    plan, _ = service.plan()
+    assert any(event.title == 'Комитет коммерческого директора' for event in plan.meetings)
+    assert {task.due for task in plan.leader_tasks} == {date(2026, 12, 2), date(2026, 12, 15)}
+    assert 'на субботу' in next(email.subject for email in service.inbox() if email.id == 'm008')
+
+    preview, workspace = copy_preview(settings, 'p01', workspace, tmp_path / 'preview')
+    run_async(seed(preview, workspace, 'p01', PreviewBot(2), tmp_path / 'history'))
+    output = capsys.readouterr().out
+    assert '🕘 26 ноября' in output and 'План на пятницу, 27 ноября' in output
+    assert '7 декабря' not in output and '8 декабря' not in output
+    draft, = Service(preview, 'p01').drafts()
+    assert 'срок: 2026-11-27' in draft.body and 'срок: 2026-11-28' in draft.body

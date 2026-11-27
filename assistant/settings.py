@@ -15,6 +15,7 @@ EXTERNAL_SETTINGS = (
     'ASSISTANT_PROFILES', 'ASSISTANT_STATE', 'ASSISTANT_DEMO_STATE', 'ASSISTANT_DATASET', 'ASSISTANT_DATASET_PROFILE',
     'WEB_TOKEN', 'WEB_COOKIE_SECURE', 'DEEPGRAM_API_KEY', 'DEEPGRAM_API_KEY_2', 'SPEECHKIT_API_KEY',
     'MODEL_PROVIDER', 'CODEX_LIB_PATH', 'MODEL_NAME', 'MODEL_BASE_URL', 'MODEL_API_KEY',
+    'GIGACHAT_AUTH_KEY', 'GIGACHAT_SCOPE', 'GIGACHAT_MODEL', 'GIGACHAT_CA_FILE', 'MODEL_TARIFFS_RUB',
     'CHAT_PROVIDER', 'CLAUDE_BIN', 'CLAUDE_MODEL', 'ASSISTANT_PROTOCOLS',
     'ASSISTANT_TOPICS', 'ASSISTANT_TOPIC_OWNER', 'ASSISTANT_MEETING_OUTPUT',
     'ASSISTANT_SMTP_HOST', 'ASSISTANT_SMTP_PORT', 'ASSISTANT_SMTP_FROM', 'ASSISTANT_SMTP_USER',
@@ -45,6 +46,7 @@ class Settings:
     managed_mail: bool = False
     mail_source: str = 'csv'
     calendar_source: str = 'ics'
+    confirm_expenses: bool = False
 
     def __post_init__(self) -> None:
         if self.mail_source not in ('csv', 'imap'):
@@ -67,6 +69,7 @@ class Settings:
             topic_owner=int(config.get('ASSISTANT_TOPIC_OWNER') or '100000001'),
             meeting_output=Path(config.get('ASSISTANT_MEETING_OUTPUT') or 'meeting-output'),
             managed_mail=True,
+            confirm_expenses=True,
             mail_source='csv' if demo else config.get('ASSISTANT_MAIL_SOURCE') or 'csv',
             calendar_source='ics' if demo else config.get('ASSISTANT_CALENDAR_SOURCE') or 'ics',
         )
@@ -77,7 +80,7 @@ class Settings:
     def env(self) -> dict:
         return {**self.dotenv(), **{key: os.environ[key] for key in EXTERNAL_SETTINGS if key in os.environ}}
 
-    def chats(self) -> dict[int, str]:
+    def static_chats(self) -> dict[int, str]:
         config = self.dotenv()
         try:
             pairs = json.loads(config.get('TELEGRAM_CHATS') or '{}')
@@ -90,6 +93,23 @@ class Settings:
                 raise ValueError
         except (ValueError, TypeError) as exc:
             raise ValueError('TELEGRAM_CHATS должен сопоставлять личные chat_id и уникальные ID профилей') from exc
+        return chats
+
+    def chats(self) -> dict[int, str]:
+        from .profile_store import Profiles
+
+        chats = self.static_chats()
+
+        profiles = Profiles(self.active())
+        configured = chats.copy()
+        for profile_id, path in profiles.paths().items():
+            chat = profiles.private_chat(path)
+            if chat is None:
+                continue
+            if ((chat in chats and chats[chat] != profile_id)
+                    or (profile_id in configured.values() and configured.get(chat) != profile_id)):
+                raise ValueError('ID личного чата уже привязан к другому профилю или указан в TELEGRAM_CHATS.')
+            chats[chat] = profile_id
         return chats
 
     def data_for(self, profile_id: str) -> Path:

@@ -27,6 +27,9 @@ ASSUMPTION_LABELS = {
     'minutes_per_meeting': 'Минут на встречу',
     'minutes_per_protocol': 'Минут на подготовку протокола',
     'delegated_meetings_per_week': 'Делегированных встреч в неделю',
+    'minutes_per_plan': 'Минут на план дня',
+    'minutes_per_reminder': 'Минут на напоминание',
+    'employee_hour_rub': 'Ставка сотрудника, ₽/ч',
 }
 TEMPLATES = Environment(
     loader=FileSystemLoader(Path(__file__).with_name('templates')),
@@ -40,6 +43,7 @@ def form_values(data: dict) -> dict:
         'operations_assignee': (data['operations_assignee'] if data.get('operations_assignee') is not None
                                 else data.get('routes', DEFAULT_ROUTES).get('access', '')),
         'authority': data.get('authority', {}),
+        'rhythm': {'morning': '08:30', 'weekly': 'Пятница, 17:00', **data.get('rhythm', {})},
         'time_assumptions': {**vars(TimeAssumptions()), **data.get('time_assumptions', {})},
     }
 
@@ -59,7 +63,19 @@ def apply_form(data: dict, form: FormData, *, create: bool) -> dict:
         data[key] = [line.strip() for line in value(key).splitlines() if line.strip()]
     data.setdefault('authority', {})['expense_limit_rub'] = int(value('expense_limit_rub'))
     data['reminder_days'] = int(value('reminder_days'))
-    data.setdefault('time_assumptions', {}).update({key: int(value(key)) for key in ASSUMPTION_LABELS})
+    data.setdefault('time_assumptions', {}).update({key: int(value(key)) for key in ASSUMPTION_LABELS if key in form})
+    rhythm = data.setdefault('rhythm', {})
+    for key in ('morning', 'weekly'):
+        if key in form:
+            rhythm[key] = value(key)
+    if 'telegram_chat' in form:
+        data['telegram_chat'] = int(value('telegram_chat')) if value('telegram_chat') else None
+    protection = data.setdefault('calendar_protection', {})
+    for key in ('strategy_minutes', 'one_on_one_minutes', 'briefing_before_minutes'):
+        if key in form:
+            protection[key] = int(value(key))
+    if 'employees' in form:
+        protection['employees'] = [line.strip() for line in value('employees').splitlines() if line.strip()]
     slots = []
     for index in range(len(data.get('protected_slots', [])) + 1):
         if value(f'delete_{index}'):

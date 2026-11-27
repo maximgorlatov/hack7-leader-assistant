@@ -12,6 +12,7 @@ from datetime import date
 from pathlib import Path
 from textwrap import wrap
 
+from .dates import moscow_today
 from .embeddings import EmbeddingError, Embeddings, HashEmbeddings, LocalEmbeddings, validate_vectors
 from .models import DEFAULT_PROFILE, Organization, normalize, read_inbox
 from .profile import Profile, load_profile
@@ -390,7 +391,7 @@ class ProfileMemory:
             f"SELECT {FRAGMENT_COLUMNS}, question_kind FROM memory_fragments "
             "WHERE profile_id = ? AND kind = 'summary' ORDER BY seq",
             (self.profile_id,)).fetchall()
-        cutoff = (before or date.today()).isoformat()
+        cutoff = (before or moscow_today()).isoformat()
         titles = {}
         for row in rows:
             candidate = _title_key(row['meeting'])
@@ -417,7 +418,7 @@ class ProfileMemory:
     def one_on_one_brief(self, person: str, *, today: date | None = None, limit: int = 5) -> Brief:
         if not person.strip() or limit < 0:
             raise ValueError('Нужно имя или id сотрудника и неотрицательный лимит')
-        today = today or date.today()
+        today = today or moscow_today()
         with self.memory._snapshot():
             people = self.memory._db.execute('SELECT id, name FROM memory_people WHERE profile_id = ?',
                                              (self.profile_id,)).fetchall()

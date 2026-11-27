@@ -8,15 +8,16 @@ from datetime import date
 from pathlib import Path
 
 from .embeddings import HashEmbeddings
-from .models import DATASET, DEFAULT_PROFILE, Action, Email, Organization, normalize, read_inbox
+from .dates import moscow_today
+from .demo_data import DemoData
+from .models import DATASET, DEFAULT_PROFILE, Action, Email, Organization, normalize
 from .morning import pending_mail
 from .profile import Profile, load_profile
 from .protocols import PROTOCOLS, read_protocols
 from .registry import Assignment, Registry
-from .tasks import TaskRecord, overdue_by_date, owned_open, read_tasks
+from .tasks import TaskRecord, overdue_by_date, owned_open
 from .triage import Decision, Triage
 
-DEMO_DAY = date(2026, 12, 8)
 
 
 def closure_stats(assignments: tuple[Assignment, ...]) -> dict:
@@ -122,7 +123,7 @@ def main() -> int:
     parser.add_argument('--dataset', type=Path, default=DATASET)
     parser.add_argument('--protocols', type=Path, default=PROTOCOLS)
     parser.add_argument('--profile', type=Path, default=DEFAULT_PROFILE)
-    parser.add_argument('--today', type=date.fromisoformat, default=DEMO_DAY)
+    parser.add_argument('--today', type=date.fromisoformat, default=moscow_today())
     parser.add_argument('--protocol-year', type=int, default=2026)
     parser.add_argument('--registry', type=Path, help='SQLite-реестр для сравнения двух срезов')
     parser.add_argument('--before-date', type=date.fromisoformat, help='Дата исходного среза реестра')
@@ -136,8 +137,9 @@ def main() -> int:
         profile = load_profile(args.profile)
         organization = Organization.load(args.dataset / 'org_structure.csv')
         triage = Triage(profile, organization)
-        decisions = [(email, triage.classify(email)) for email in read_inbox(args.dataset / 'inbox.csv')]
-        tasks = read_tasks(args.dataset / 'tasks.csv')
+        data = DemoData(args.dataset, args.today)
+        decisions = [(email, triage.classify(email)) for email in data.inbox()]
+        tasks = data.tasks()
         if args.registry:
             if not args.registry.is_file():
                 parser.error(f'Реестр не найден: {args.registry}')

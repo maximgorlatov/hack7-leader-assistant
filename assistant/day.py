@@ -8,20 +8,22 @@ from pathlib import Path
 from .assignments import notice_lines, protocol_lines
 from .authority import format_rub
 from .embeddings import HashEmbeddings
-from .metrics import DEMO_DAY, build_metrics, morning_topics, render_metrics, write_json
-from .models import DATASET, DEFAULT_PROFILE, Action, Email, Organization, read_inbox
-from .morning import build_plan, pending_mail
+from .dates import moscow_today
+from .demo_data import DemoData
+from .metrics import build_metrics, morning_topics, render_metrics, write_json
+from .models import DATASET, DEFAULT_PROFILE, Action, Email, Organization
+from .morning import MONTHS, build_plan, pending_mail
 from .profile import Profile, load_profile
 from .protocols import parse_protocol
 from .registry import Registry
-from .tasks import read_tasks
 from .triage import Triage
 
 
 def run_day(dataset: Path, profile: Profile, today: date) -> tuple[str, dict]:
     yesterday = today - timedelta(days=1)
     earlier = today - timedelta(days=4)
-    recurring = 'Обновить прогноз декабря'
+    data = DemoData(dataset, today)
+    recurring = f'Обновить прогноз {MONTHS[today.month - 1]}'
     repeated_closed = 'Сверить сегментацию базы SMB'
     first_closed = 'Подготовить краткий отчёт по рискам'
     triage = Triage(profile, Organization.load(dataset / 'org_structure.csv'))
@@ -39,7 +41,7 @@ def run_day(dataset: Path, profile: Profile, today: date) -> tuple[str, dict]:
 - [x] Алексей Новиков: {repeated_closed}
 """, 'demo/forecast-followup.txt'),
     )
-    inbox = pending_mail(read_inbox(dataset / 'inbox.csv'), today, profile, set())
+    inbox = pending_mail(data.inbox(), today, profile, set())
     staged = [(email, triage.classify(email)) for email in inbox]
     lines = [f'ДЕНЬ РУКОВОДИТЕЛЯ · {profile.name} · {today:%d.%m.%Y}',
              'Почта и календарь из набора заказчика. Протокол рабочего дня, расход и закрытия смоделированы.']
@@ -47,8 +49,9 @@ def run_day(dataset: Path, profile: Profile, today: date) -> tuple[str, dict]:
         for protocol in history:
             registry.approve(protocol)
         before = registry.assignments(today)
-        plan = build_plan(today, profile, dataset / 'calendar.ics', dataset / 'tasks.csv',
-                          staged, assignments=before)
+        tasks = data.tasks()
+        plan = build_plan(today, profile, None, tasks, staged, assignments=before,
+                          extra_events=data.calendar(profile.timezone))
         lines.extend([
             '',
             f'{profile.morning_at:%H:%M} · Утренний план ({profile.channels.get("decisions", "Telegram")}, демо)',
@@ -114,7 +117,7 @@ def run_day(dataset: Path, profile: Profile, today: date) -> tuple[str, dict]:
                       *(f'  {line}' for line in notice_lines(registry.remind(today)))])
 
         metrics = build_metrics(
-            profile, today, handled, read_tasks(dataset / 'tasks.csv'), before, registry.assignments(today),
+            profile, today, handled, tasks, before, registry.assignments(today),
             closure_source='Закрытия с первой встречи рассчитаны на смоделированных событиях дня.',
         )
     lines.extend(['', '17:00 · Метрики', render_metrics(metrics)])
@@ -123,7 +126,7 @@ def run_day(dataset: Path, profile: Profile, today: date) -> tuple[str, dict]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description='Сквозная демонстрация рабочего дня руководителя')
-    parser.add_argument('--today', type=date.fromisoformat, default=DEMO_DAY)
+    parser.add_argument('--today', type=date.fromisoformat, default=moscow_today())
     parser.add_argument('--dataset', type=Path, default=DATASET)
     parser.add_argument('--profile', type=Path, default=DEFAULT_PROFILE)
     parser.add_argument('--json', type=Path)

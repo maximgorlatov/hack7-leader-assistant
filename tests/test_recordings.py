@@ -18,7 +18,9 @@ from fastapi.testclient import TestClient
 from assistant.agent import _snapshot_protocols
 from assistant.bot import tick_chat
 from assistant.chat import answer_question
-from assistant.meeting_services import Segment
+from assistant.meeting_protocol import Meeting, finalize
+from assistant.meeting_services import Segment, wav_sink
+from assistant.protocols import parse_protocol
 from assistant.recording_stt import deepgram, speechkit, transcribe
 from assistant.service import Service
 from assistant.settings import Settings
@@ -91,6 +93,36 @@ def stop_recording(client, path, headers, count):
 def audio_tools():
     if not shutil.which('ffmpeg'):
         pytest.skip('Требуется ffmpeg')
+
+
+def test_finalize_recovers_agent_lines_and_keeps_sources_stable(tmp_path):
+    meeting = Meeting('p01', TITLE, '2026-11-26')
+    folder = meeting.save_transcript(tmp_path, [Segment(0, 0, 2, QUOTE)], error=None)
+    (folder / 'dialog.txt').write_text(f'Участник: {QUOTE}\nАгент: Записал.\n', encoding='utf-8')
+    draft = {**PROTOCOL, 'tasks': [{**PROTOCOL['tasks'][0], 'due': 'до пятницы', 'sources': [1, 2]}]}
+    builder = Mock(return_value=draft)
+    path = finalize(folder, draft_builder=builder)
+    assert finalize(folder, draft_builder=builder) == path
+    builder.assert_called_once()
+    segments = json.loads((folder / 'transcript.json').read_text())['segments']
+    assert [(item['id'], item['speaker'], item['start']) for item in segments] == [(1, 0, 0), (2, 'Агент', 2)]
+    assert builder.call_args.args[0]['segments'] == segments
+    task, = parse_protocol(path.read_text(), str(path)).mentions
+    assert task.due.isoformat() == '2026-11-27'
+
+
+def test_wav_header_is_current_at_checkpoints_before_close(tmp_path, monkeypatch):
+    now = 0
+    monkeypatch.setattr('assistant.meeting_services.time.monotonic', lambda: now)
+    path = tmp_path / 'recording.wav'
+    with path.open('wb') as out, wave.open(out, 'wb') as wav:
+        wav.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+        write = wav_sink(wav, out)
+        for now in (0, 5, 10):
+            write(b'\0\0' * 10)
+        with wave.open(str(path), 'rb') as recovered:
+            assert recovered.getnframes() == 30
+            assert len(recovered.readframes(30)) == 60
 
 
 def test_parts_replayed_after_lost_ack_and_joined(stand, wav, recognizer):

@@ -5,6 +5,7 @@ import sqlite3
 from datetime import date
 from pathlib import Path
 
+from .dates import moscow_today
 from .embeddings import EmbeddingError, HashEmbeddings, LocalEmbeddings
 from .models import DEFAULT_PROFILE
 from .profile import load_profile
@@ -77,10 +78,10 @@ def main() -> int:
         if command == 'approve':
             sub.add_argument('--link', action='append', default=[], metavar='L42=ASSIGNMENT_ID')
         if command == 'dispatch':
-            sub.add_argument('--today', type=date.fromisoformat, default=date.today())
+            sub.add_argument('--today', type=date.fromisoformat, default=moscow_today())
     for command in ('list', 'remind', 'close'):
         sub = commands.add_parser(command)
-        sub.add_argument('--today', type=date.fromisoformat, default=date.today())
+        sub.add_argument('--today', type=date.fromisoformat, default=moscow_today())
         if command == 'close':
             sub.add_argument('task_id')
     commands.add_parser('outbox')

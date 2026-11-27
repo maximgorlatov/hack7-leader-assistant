@@ -220,7 +220,7 @@ def _fold(line: str) -> str:
 
 
 def queue_event(db: sqlite3.Connection, key: str, title: str, start: datetime, end: datetime,
-                now: datetime, kind: str, recipients: tuple[str, ...] = ()) -> None:
+                now: datetime, kind: str, recipients: tuple[str, ...] = (), *, category: str = '') -> None:
     def instant(value: datetime) -> str:
         return value.astimezone(UTC).strftime('%Y%m%dT%H%M%SZ')
 
@@ -228,6 +228,7 @@ def queue_event(db: sqlite3.Connection, key: str, title: str, start: datetime, e
               'BEGIN:VEVENT', f'UID:{artifact_id(key)}@calendar.invalid', f'DTSTAMP:{instant(now)}',
               f'DTSTART:{instant(start)}', f'DTEND:{instant(end)}', f'SUMMARY:{_ical_text(title)}',
               'TRANSP:OPAQUE',
+              *([f'CATEGORIES:{_ical_text(category)}'] if category else []),
               *[f'ATTENDEE:mailto:{address}' for address in recipients], 'END:VEVENT', 'END:VCALENDAR']
     payload = ('\r\n'.join(map(_fold, fields)) + '\r\n').encode()
     db.execute('INSERT OR IGNORE INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?)',

@@ -81,6 +81,6 @@ def followups(text: str, profile: Profile) -> tuple[tuple[datetime, datetime, st
             if not title or end <= start:
                 raise ValueError
         except ValueError as exc:
-            raise ValueError('Формат встречи — Встреча: 2026-12-14T10:00 | 2026-12-14T10:30 | Тема') from exc
+            raise ValueError('Формат встречи — Встреча: ГГГГ-ММ-ДДT10:00 | ГГГГ-ММ-ДДT10:30 | Тема') from exc
         events.append((start, end, title))
     return tuple(events)

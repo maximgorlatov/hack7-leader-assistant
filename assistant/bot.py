@@ -9,7 +9,7 @@ import re
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from html import escape, unescape
 from pathlib import Path
 from textwrap import wrap
@@ -24,7 +24,8 @@ from telegram.ext import (
 )
 
 from .authority import format_rub
-from .autonomy import DecisionKey, MailDecision
+from .briefing import briefing_text
+from .autonomy import DecisionKey, MailDecision, mail_decision_id
 from .caldav_calendar import CalendarError
 from .chat import ChatReply, answer_question
 from .delivery import MailTransport
@@ -33,6 +34,7 @@ from .imap_mail import MailboxError
 from .mail_cards import (REWRITE_FAILED, MailCard, MailResponse, assignee_choices, assignee_token,
                          render_mail_card, rewrite_response)
 from .mail_flow import MailFlow, QueueView, SECTION, PAGE_SIZE, line_for, pages
+from .model_usage import track
 from .models import Action, Email, category_key, normalize
 from .morning import (
     COMMITMENTS_TITLE, MorningPlan, compact_text, day_label, humanize_dates, render_plan_summary, render_telegram_html,
@@ -225,7 +227,7 @@ async def send_plan(bot: Bot, chat: Target, service: Service, *, expanded_day: d
         if expanded_day is None:
             if len(parts) > 1:
                 buttons = InlineKeyboardMarkup(
-                    [[_button('Показать всё', f'd:expand:{plan.today.isoformat()}:{scope}')]],
+                    [[_button('Показать всё', f'd:expand:{plan.today.isoformat()}:{scope}')], *_plan_links(plan, scope)],
                 )
                 text = render_plan_summary(plan)
             else:
@@ -237,7 +239,8 @@ async def send_plan(bot: Bot, chat: Target, service: Service, *, expanded_day: d
     elif expanded_day is None:
         rows = sum(max(1, len(wrap(line, width=40))) for line in telegram_visible_text(parts[0]).splitlines())
         if len(parts) > 1 or rows > 16:
-            buttons = InlineKeyboardMarkup([[_button('Показать всё', f'd:expand:{plan.today.isoformat()}:{scope}')]])
+            buttons = InlineKeyboardMarkup([[_button('Показать всё', f'd:expand:{plan.today.isoformat()}:{scope}')],
+                                            *_plan_links(plan, scope)])
             await _send(bot, chat, render_plan_summary(plan), parse_mode=ParseMode.HTML, reply_markup=buttons)
             return
     reminders = _plan_reminders(plan, scope) if interactive else None
@@ -259,7 +262,69 @@ def _plan_reminders(plan, scope: str):
         [_button(f'🔔 Напомнить · {compact_text(item.task_title, 40)}', f'r:remind:{item.key}:{scope}')]
         for item in plan.meeting_reminders
     ]
+    rows.extend(_plan_links(plan, scope))
     return InlineKeyboardMarkup(rows) if rows else None
+
+
+def _plan_links(plan: MorningPlan, scope: str):
+    if not plan.protection_offered:
+        return []
+    return [[_button('Защитить время', f'k:show:{plan.today.isoformat()}:{scope}'),
+             _button('Часы за неделю', f'h:hours:0:{scope}')]]
+
+
+async def send_protection(bot: Bot, chat: Target, service: Service, week: date) -> None:
+    blocks = await asyncio.to_thread(service.protected_proposals, week)
+    scope = _scope(service)
+    next_week = week + timedelta(days=7)
+    buttons = [[_button('Следующая неделя', f'k:show:{next_week.isoformat()}:{scope}')]]
+    if not blocks:
+        await _text(bot, chat, 'На эту неделю нет свободных блоков для добавления по настройкам профиля.',
+                    markup=InlineKeyboardMarkup(buttons))
+        return
+    lines = ['Свободные слоты под стратегию и 1:1']
+    for block in blocks:
+        lines.append(f'• {day_label(block.start.date())} · {block.start:%H:%M}–{block.end:%H:%M} · {block.title}')
+    key = service.protection_key(blocks)
+    buttons.insert(0, [_button('Поставить блоки', f'k:add:{week.isoformat()}:{key}:{scope}')])
+    for block in {block.employee: block for block in blocks if block.employee}.values():
+        selector = block.employee
+        token = hashlib.sha256(selector.encode()).hexdigest()[:12]
+        buttons.append([_button(f'Сводка · {compact_text(block.title.removeprefix("1:1 с "), 32)}',
+                                f'b:brief:{token}:{scope}')])
+    await _text(bot, chat, '\n'.join(lines), markup=InlineKeyboardMarkup(buttons))
+
+
+async def send_assignment_board(bot: Bot, chat: Target, service: Service, page: int = 0) -> None:
+    tasks = await asyncio.to_thread(service.assignment_board)
+    today = service.today()
+    scope = _scope(service)
+    labels = ('Просрочено', 'Сегодня', 'В срок', 'Без срока')
+    def status(task):
+        due, _ = task.deadline
+        return 3 if due is None else 0 if due < today else 1 if due == today else 2
+
+    counts = [sum(status(task) == index for task in tasks) for index in range(len(labels))]
+    start = max(0, min(page * 5, ((len(tasks) - 1) // 5) * 5))
+    lines = ['Поручения и контроль', ' · '.join(f'{label} {count}' for label, count in zip(labels, counts)), '',
+             '№ | Статус | Срок | Исполнитель · Поручение']
+    buttons = []
+    for number, task in enumerate(tasks[start:start + 5], start + 1):
+        due, _ = task.deadline
+        lines.append(f'{number} | {labels[status(task)]} | {day_label(due) if due else "—"} | '
+                     f'{task.owner or "—"} · {compact_text(task.title, 110)}')
+        buttons.append([_button(f'{number} · {label}', f'j:{command}:{task.id}:{scope}')
+                        for label, command in (('Продлить', 'move'), ('Напомнить', 'remind'), ('Закрыть', 'close'))])
+    if not tasks:
+        lines[-1] = 'Открытых поручений нет.'
+    paging = []
+    if start:
+        paging.append(_button('‹ Назад', f'j:page:{start // 5 - 1}:{scope}'))
+    if start + 5 < len(tasks):
+        paging.append(_button('Далее ›', f'j:page:{start // 5 + 1}:{scope}'))
+    if paging:
+        buttons.append(paging)
+    await _text(bot, chat, '\n'.join(lines), markup=InlineKeyboardMarkup(buttons) if buttons else None)
 
 
 async def send_mail_card(bot: Bot, chat: Target, service: Service, card: MailCard, *, status: str = '') -> None:
@@ -328,7 +393,10 @@ async def send_welcome(bot: Bot, chat: Target, *, examples: tuple[str, ...] = ()
             'Задайте вопрос текстом, голосом или через /ask.\n\n'
             '☀️ /plan — план на сегодня\n'
             '📝 /protocol — протоколы на утверждение\n'
-            '📊 /metrics — итоги недели\n'
+            '📊 /hours — освобождённые часы и стоимость\n'
+            '✅ /tasks — поручения и контроль\n'
+            '🗓 /protect — защита времени на неделю\n'
+            '👥 /brief &lt;имя&gt; — сводка к 1:1\n'
             '👤 /profile — ваш профиль\n'
             '/reset — начать диалог заново')
     if examples:
@@ -336,27 +404,55 @@ async def send_welcome(bot: Bot, chat: Target, *, examples: tuple[str, ...] = ()
     await _send(bot, chat, text, parse_mode=ParseMode.HTML)
 
 
-def metrics_text(metrics: dict, *, telegram: bool = False) -> str:
-    mail = '—' if metrics['mail_percent'] is None else f'{metrics["mail_percent"]:g}%'
-    seconds = '—' if metrics['protocol_seconds'] is None else f'{metrics["protocol_seconds"]:g} с'
+def metrics_text(metrics: dict, *, telegram: bool = False, legacy: bool = False) -> str:
+    total = metrics['mail_total' if legacy else 'unique_mail_total']
+    autonomous = metrics['mail_autonomous' if legacy else 'unique_mail_autonomous']
+    mail = f'{100 * autonomous / total:.1f}'.removesuffix('.0') + '%' if total else '—'
+    seconds = '—' if metrics['telegram_median'] is None else f'{metrics["telegram_median"]:g} с'
     tasks = metrics['tasks']
     first = f'{tasks["closed_first"]}/{tasks["closed"]}' if tasks['closed'] else '—'
     title = f'Неделя с {day_label(metrics["week_start"], full=True)}'
     if telegram:
         title = f'📊 <b>{title}</b>'
-    return (f'{title}\n\n'
-            f'⏱ Экономия времени (оценка) · {metrics["hours"]:g} ч\n'
-            f'✉️ Письма без вашего участия · {mail} ({metrics["mail_autonomous"]}/{metrics["mail_total"]})\n'
-            f'📝 От встречи до черновика · {seconds}\n'
-            f'✅ Закрыто с первой встречи · {first}\n'
-            f'✏️ Запомнено правок · {metrics["corrections"]}')
+    rates = metrics['assumptions']
+    labels = (('mail', 'Письма', rates.minutes_per_email), ('protocol', 'Протоколы', rates.minutes_per_protocol),
+              ('plan', 'Утренние планы', rates.minutes_per_plan), ('reminder', 'Напоминания', rates.minutes_per_reminder))
+    rows = [title, '', f'⏱ Экономия времени (оценка) · {metrics["tracked_hours"]:g} ч']
+    for key, label, rate in labels:
+        rows.append(f'• {label} · {metrics["minutes_counts"][key]} × {rate} мин = '
+                    f'{metrics["minutes_by_kind"][key] / 60:.2f} ч')
+    rows.extend(('', f'✉️ Письма без вашего участия · {mail} ({autonomous}/{total})',
+                 f'📝 Конец встречи → протокол в Telegram · медиана {seconds} ({metrics["telegram_protocols"]})',
+                 f'✅ Закрыто с первой встречи · {first}', f'✏️ Запомнено правок · {metrics["corrections"]}',
+                 '', f'Стоимость модели · {metrics["model_calls"]} вызовов, {metrics["total_tokens"]} известных токенов'))
+    if legacy and metrics['protocol_seconds'] is not None:
+        rows.append(f'От встречи до черновика · {metrics["protocol_seconds"]:g} с')
+    for key, label in (('mail', 'Письмо'), ('protocol', 'Протокол'), ('plan', 'План'), ('meeting', 'Встреча')):
+        cost = metrics['costs'].get(key)
+        if cost and cost['average'] is not None:
+            amount = f'{cost["average"]:.4f} ₽ ({cost["priced"]}/{cost["items"]})'
+        elif cost:
+            amount = 'нет полного тарифа или разбивки токенов'
+        else:
+            amount = '0 ₽ за вызовы модели' if key == 'plan' else 'нет вызовов модели'
+        manual = getattr(rates, f'minutes_per_{key}', 0)
+        if rates.employee_hour_rub and manual:
+            amount += f' · вручную ≈ {manual * rates.employee_hour_rub / 60:.2f} ₽'
+        rows.append(f'• {label} · {amount}')
+    rate = rates.employee_hour_rub
+    if rate:
+        rows.append(f'Ставка сотрудника · {rate:g} ₽/ч · оценка сэкономленного времени '
+                    f'{sum(metrics["minutes_by_kind"].values()) * rate / 60:.2f} ₽')
+    if metrics['model_unpriced']:
+        rows.append(f'Вызовов без полной цены · {metrics["model_unpriced"]}')
+    return '\n'.join(rows)
 
 
 def _profile_pages(profile: Profile) -> tuple[str, ...]:
     budget = format_rub(profile.expense_limit_rub * 100)
     timezone = escape(str(profile.timezone), quote=False)
     expenses = (f'Разовый расход без согласования · до {budget}'
-                if profile.expense_limit_rub else 'Расходы требуют согласования')
+                if profile.expense_limit_rub and not profile.require_expense_confirmation else 'Расходы требуют согласования')
     lines = [
         '👤 <b>Ваш профиль</b>',
         f'<b>{escape(compact_text(profile.name, 180), quote=False)}</b>',
@@ -574,6 +670,11 @@ class TelegramUI:
         return await asyncio.to_thread(Service, self.settings, profile)
 
     async def command(self, update: Update, context: Context) -> None:
+        message, chat = update.effective_message, update.effective_chat
+        if message and message.text.split(maxsplit=1)[0].split('@')[0].lower() == '/id':
+            if chat and chat.type == ChatType.PRIVATE:
+                await _text(context.bot, chat.id, f'Ваш личный ID Telegram · {chat.id}')
+            return
         service = await self.service(update)
         if service is None or update.effective_message is None:
             return
@@ -595,9 +696,17 @@ class TelegramUI:
             await asyncio.to_thread(service.reset_chat)
             context.chat_data.pop(self.state_key(update, 'mail_input'), None)
             await _text(context.bot, chat, 'История диалога и неподтверждённые предложения очищены.')
-        elif command == '/metrics':
-            metrics = await asyncio.to_thread(service.metrics)
-            await _send(context.bot, chat, metrics_text(metrics, telegram=True), parse_mode=ParseMode.HTML)
+        elif command in ('/metrics', '/hours'):
+            await send_hours(context.bot, self.target(update, Event.CONVERSATION), service, legacy=command == '/metrics')
+        elif command == '/tasks':
+            await send_assignment_board(context.bot, self.target(update, Event.ASSIGNMENT_PENDING), service)
+        elif command == '/protect':
+            await send_protection(context.bot, self.target(update, Event.DAY_PLAN_UPDATED), service, service.today())
+        elif command == '/brief':
+            if not arguments:
+                await _text(context.bot, chat, 'Напишите имя, ID или email сотрудника после /brief.')
+            else:
+                await send_briefing(context.bot, self.target(update, Event.DAY_PLAN_UPDATED), service, arguments[0])
         elif command == '/protocol':
             chat = self.target(update, Event.PROTOCOL_APPROVAL)
             drafts = await asyncio.to_thread(service.drafts)
@@ -650,6 +759,43 @@ class TelegramUI:
             await _text(context.bot, chat, 'Кнопка относится к другому профилю или прогону.')
             return
         try:
+            if kind == 'h':
+                await send_hours(context.bot, self.target(update, Event.CONVERSATION), service)
+                return
+            if kind == 'k':
+                week = date.fromisoformat(key)
+                if operation == 'show':
+                    await send_protection(context.bot, chat, service, week)
+                else:
+                    count = await asyncio.to_thread(service.reserve_protection, week, version[0])
+                    status = f'Защищённые блоки добавлены в календарь · {count}.' if count else 'Блоки уже добавлены.'
+                    try:
+                        await asyncio.to_thread(service.flush_calendar)
+                    except CalendarError:
+                        status = 'Блоки сохранены в очереди календаря, запись повторится автоматически.'
+                    await _text(context.bot, chat, status)
+                return
+            if kind == 'b':
+                selector = next((item for item in service.profile.calendar_protection.employees
+                                 if hashlib.sha256(item.encode()).hexdigest()[:12] == key), None)
+                if selector:
+                    await send_briefing(context.bot, chat, service, selector)
+                return
+            if kind == 'j':
+                if operation == 'page':
+                    await send_assignment_board(context.bot, chat, service, int(key))
+                elif operation == 'move':
+                    await self._prompt(update, context.bot, chat, context,
+                                       ('extend', key, 0, scope), 'Введите новый срок в формате ГГГГ-ММ-ДД.')
+                else:
+                    if operation == 'close':
+                        result = await asyncio.to_thread(service.close_assignment, key)
+                    else:
+                        result = await asyncio.to_thread(service.act_on_overdue, key, 'remind', active=True)
+                    await _text(context.bot, chat, result)
+                    if operation == 'close':
+                        await send_assignment_board(context.bot, chat, service)
+                return
             if kind == 'l' or kind == 'm' and self._mail_flow(chat, service):
                 async with self.workspace.mail_lock:
                     if kind == 'l':
@@ -866,10 +1012,11 @@ class TelegramUI:
             if entry.mode == 'other':
                 card = await asyncio.to_thread(service.delegate_mail_card, entry.item, entry.revision, text.strip())
             else:
-                revised, add, remove = await asyncio.to_thread(
-                    rewrite_response, card.mail, card.response, text, self.providers,
-                    today=service.today(), verbatim=entry.mode == 'ready',
-                )
+                with track(service, 'mail', mail_decision_id(card.mail)):
+                    revised, add, remove = await asyncio.to_thread(
+                        rewrite_response, card.mail, card.response, text, self.providers,
+                        today=service.today(), verbatim=entry.mode == 'ready',
+                    )
                 note = 'готовый текст' if revised == text else text
                 card = await asyncio.to_thread(
                     service.revise_mail_card, entry.item, entry.revision, revised, note, add, remove,
@@ -933,6 +1080,10 @@ class TelegramUI:
                 draft, rule = await asyncio.to_thread(service.edit_protocol, item, version, text)
                 await _text(context.bot, chat, f'Запомнил правило для следующих протоколов.\n{rule}')
                 await send_draft(context.bot, chat, service, draft)
+            elif kind == 'extend':
+                result = await asyncio.to_thread(service.act_on_overdue, item, 'move', text, active=True)
+                await _text(context.bot, chat, result)
+                await send_assignment_board(context.bot, chat, service)
             elif kind == 'overdue':
                 result = await asyncio.to_thread(service.act_on_overdue, item, 'move', text)
                 with suppress(TelegramError):
@@ -1006,6 +1157,33 @@ async def send_task_notices(bot: Bot, chat: Target, service: Service) -> None:
         await asyncio.to_thread(service.acknowledge_followup, notice.id)
 
 
+async def send_hours(bot: Bot, chat: Target, service: Service, today: date | None = None,
+                     *, legacy: bool = False) -> None:
+    metrics = await asyncio.to_thread(service.metrics, today)
+    await _send(bot, chat, metrics_text(metrics, telegram=True, legacy=legacy), parse_mode=ParseMode.HTML)
+
+
+async def send_briefing(bot: Bot, chat: Target, service: Service, selector: str) -> None:
+    brief = await asyncio.to_thread(service.employee_briefing, selector)
+    await _text(bot, chat, briefing_text(brief))
+
+
+def weekly_due(profile: Profile, now: datetime) -> tuple[str, date] | None:
+    days = ('пон', 'вто', 'сре', 'чет', 'пят', 'суб', 'вос')
+    rhythm = profile.rhythm.get('weekly', 'Пятница, 17:00').casefold()
+    day = next((index for index, prefix in enumerate(days) if rhythm.startswith(prefix)), 4)
+    match = re.search(r'\b(\d{1,2}):(\d{2})\b', rhythm)
+    try:
+        at = time(int(match[1]), int(match[2])) if match else time(17)
+    except ValueError:
+        at = time(17)
+    monday = now.date() - timedelta(days=now.weekday())
+    due = monday + timedelta(days=day)
+    if now < datetime.combine(due, at, profile.timezone):
+        return None
+    return f'weekly:{monday}', now.date()
+
+
 async def tick_chat(bot: Bot, settings: Settings, chat: int, profile: str,
                     now: datetime | None = None, *, workspace: Workspace | None = None,
                     transport: MailTransport | None = None) -> None:
@@ -1014,7 +1192,8 @@ async def tick_chat(bot: Bot, settings: Settings, chat: int, profile: str,
         return workspace.destination(event) if workspace else chat
 
     instant = now or service.clock()
-    if settings.mail_source == 'imap' and not settings.demo:
+    use_imap = settings.mail_source == 'imap' and not settings.demo and profile == settings.dataset_profile
+    if use_imap:
         try:
             await asyncio.to_thread(service.ingest)
         except MailboxError as exc:
@@ -1031,7 +1210,7 @@ async def tick_chat(bot: Bot, settings: Settings, chat: int, profile: str,
             else:
                 await asyncio.to_thread(service.morning_sent, local.date(), mark=True)
                 sent_plan = True
-    if (not settings.demo or now is not None) and settings.mail_source != 'imap':
+    if (not settings.demo or now is not None) and not use_imap:
         await asyncio.to_thread(service.ingest)
     if settings.meeting_output:
         await asyncio.to_thread(service.import_meeting_outbox, settings.meeting_output)
@@ -1040,12 +1219,13 @@ async def tick_chat(bot: Bot, settings: Settings, chat: int, profile: str,
             await send_plan(bot, chat, service, workspace=workspace)
         except CalendarError as exc:
             LOG.warning('Обновление плана: %s', exc)
-    if workspace:
+    if workspace and settings.managed_mail:
         async with workspace.mail_lock:
             await publish_mail_flow(bot, workspace.destination(Event.MAIL_APPROVAL), service)
     elif settings.managed_mail:
         await send_pending_mail(bot, chat, service)
     if settings.managed_mail or workspace:
+        await asyncio.to_thread(service.remind, local.date())
         await send_task_notices(bot, destination(Event.ASSIGNMENT_PENDING), service)
         for key, text in await asyncio.to_thread(service.meeting_updates):
             markup = InlineKeyboardMarkup([[_button('Рассмотрено', f'q:ack:{key}:{_scope(service)}')]])
@@ -1054,13 +1234,23 @@ async def tick_chat(bot: Bot, settings: Settings, chat: int, profile: str,
     for draft in await asyncio.to_thread(service.drafts, unannounced=True):
         await send_draft(bot, destination(Event.PROTOCOL_APPROVAL), service, draft)
         await asyncio.to_thread(service.mark_announced, draft.id)
-    if settings.mail_source == 'imap' and not settings.demo:
+    try:
+        for key, selector in await asyncio.to_thread(service.due_briefings):
+            await send_briefing(bot, destination(Event.DAY_PLAN_UPDATED), service, selector)
+            await asyncio.to_thread(service.mark_telegram_sent, key)
+    except CalendarError as exc:
+        LOG.warning('Подготовка сводки 1:1: %s', exc)
+    weekly = weekly_due(service.profile, local)
+    if weekly and not await asyncio.to_thread(service.telegram_sent, weekly[0]):
+        await send_hours(bot, destination(Event.CONVERSATION), service, weekly[1])
+        await asyncio.to_thread(service.mark_telegram_sent, weekly[0])
+    if use_imap:
         transport = await asyncio.to_thread(service.mail_transport)
     try:
         await asyncio.to_thread(service.flush_calendar)
     except CalendarError as exc:
         LOG.warning('Запись в календарь: %s', exc)
-    if transport is not None:
+    if transport is not None and profile == settings.dataset_profile:
         await asyncio.to_thread(service.flush_mail, transport)
 
 
@@ -1116,7 +1306,7 @@ def build_application(settings: Settings, transcribe: Transcribe | None = None) 
                    .get_updates_request(HTTPXRequest(connect_timeout=20, read_timeout=60, write_timeout=40, pool_timeout=30)))
     app = (builder.defaults(Defaults(parse_mode=ParseMode.HTML))
            .post_init(start).post_stop(stop).post_shutdown(stop).build())
-    app.add_handler(CommandHandler(['start', 'plan', 'metrics', 'protocol', 'profile', 'ask', 'reset'], ui.command))
+    app.add_handler(CommandHandler(['start', 'plan', 'metrics', 'hours', 'tasks', 'protect', 'brief', 'protocol', 'profile', 'ask', 'reset', 'id'], ui.command))
     app.add_handler(CallbackQueryHandler(
         ui.callback, pattern=r'^(?:m:(?:approve|reject|delegate|edit):\d+(?::\d+)?'
                              r'|m:(?:ready|other|back|yes|no|fullmail|fullreply):\d+:\d+'
@@ -1124,6 +1314,9 @@ def build_application(settings: Settings, transcribe: Transcribe | None = None) 
                              r'|a:confirm:\d+|(?:s:reply|r:remind):[0-9a-f]{24}'
                              r'|d:expand:\d{4}-\d{2}-\d{2}|t:close:a-[0-9a-f]{16}|f:close:\d+'
                              r'|o:(?:remind|move|take):a-[0-9a-f]{16}'
+                             r'|j:(?:remind|move|close):a-[0-9a-f]{16}|j:page:\d+'
+                             r'|h:hours:0|b:brief:[0-9a-f]{12}'
+                             r'|k:show:\d{4}-\d{2}-\d{2}|k:add:\d{4}-\d{2}-\d{2}:[0-9a-f]{12}'
                              r'|(?:q:ack|x:review):[0-9a-f]{24}'
                              r'|l:(?:open|hide|page|skip|later|approve|single):\d+'
                              r'|l:batchpage:\d+\.\d+|l:show:[a-z]+|l:review:[0-9a-f]{24}):[0-9a-f]{10}$'))

@@ -132,7 +132,7 @@ class CalDAVCalendar:
         return tuple(sorted(events, key=lambda event: event.start))
 
     def flush(self, db) -> None:
-        rows = db.execute("SELECT key, content FROM artifacts WHERE kind='followup' AND folder='calendar' "
+        rows = db.execute("SELECT key, content FROM artifacts WHERE kind IN ('followup', 'protected') AND folder='calendar' "
                           'AND key NOT IN (SELECT artifact FROM caldav_deliveries) ORDER BY rowid').fetchall()
         if not rows:
             return

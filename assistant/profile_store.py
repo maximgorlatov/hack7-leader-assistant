@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import fcntl
 from tempfile import NamedTemporaryFile
 
 import yaml
@@ -28,6 +29,7 @@ def atomic_write(path: Path, data: bytes, *, create: bool = False) -> None:
 
 class Profiles:
     def __init__(self, settings: Settings) -> None:
+        self.settings = settings
         self.source = settings.profiles
         self.edited = settings.state / 'profiles'
 
@@ -40,6 +42,10 @@ class Profiles:
                 profile = load_profile(path)
                 paths[checked_id(profile.id)] = path
         return paths
+
+    @staticmethod
+    def private_chat(path: Path) -> int | None:
+        return load_profile(path).telegram_chat
 
     def data(self, profile_id: str) -> dict:
         path = self.paths().get(checked_id(profile_id))
@@ -55,7 +61,20 @@ class Profiles:
 
     def save(self, data: dict, *, create: bool = False) -> Profile:
         profile = profile_from_data(data)
-        profile_id = checked_id(profile.id)
+        checked_id(profile.id)
+        self.edited.mkdir(parents=True, exist_ok=True)
+        with (self.edited / '.profiles.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return self._save(profile, data, create=create)
+
+    def _save(self, profile: Profile, data: dict, *, create: bool) -> Profile:
+        profile_id = profile.id
+        if profile.telegram_chat is not None:
+            static = self.settings.static_chats()
+            bound = self.settings.chats().get(profile.telegram_chat)
+            if ((bound is not None and bound != profile_id)
+                    or (profile_id in static.values() and static.get(profile.telegram_chat) != profile_id)):
+                raise ValueError('Этот профиль или личный чат уже привязан в Telegram.')
         if create and profile_id in self.paths():
             raise ValueError('Профиль с таким ID уже есть.')
         if not create and profile_id not in self.paths():
