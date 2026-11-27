@@ -67,7 +67,7 @@ class Dialog:
 
     def reply(self, utterance: str) -> str:
         config = dict(self.settings if self.settings is not None else __import__('assistant.settings', fromlist=['Settings']).Settings().env())
-        config['CLAUDE_MODEL'] = config.get('MEETING_DIALOG_MODEL') or 'claude-opus-5-5'
+        config['CLAUDE_MODEL'] = config.get('MEETING_DIALOG_MODEL') or 'claude-sonnet-5'
         data = meeting_json(self.system(), self.prompt(utterance), _SCHEMA, settings=config,
                             step='Модель не ответила на реплику', gemini_model_key='GEMINI_DIALOG_MODEL',
                             timeout=15, validate=_validate)

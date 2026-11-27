@@ -1929,7 +1929,7 @@ class Service:
                  ended_at.astimezone(self.profile.timezone).date().isoformat(), _json(recipients), announced),
             )
             elapsed = (ready - ended).total_seconds()
-            self._event(db, 'protocol_ready', f'Протокол готов за {elapsed:.1f} с')
+            self._event(db, 'protocol_ready', f'Черновик протокола готов за {elapsed:.1f} с')
             return Draft(cursor.lastrowid, body, 1, 'draft', source.startswith(ABSENT_SOURCE))
 
     def recording_draft(self, recording_id: str) -> Draft | None:
@@ -2179,7 +2179,7 @@ class Service:
                         "AND kind IN ('assignment', 'assign_owner')", (self.profile.id, file),
                     ).fetchone()[0]
                     self._event(db, 'assignments_dispatched',
-                                f'Поручения разосланы · {count}. Встреч в календаре · {len(events)}')
+                                f'Поручения в очереди на отправку · {count}. Встреч в календаре · {len(events)}')
             materialize(db, self.directory)
             self._save_recording_approval(row['source'], row['body'])
         if already_approved:

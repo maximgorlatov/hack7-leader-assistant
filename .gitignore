@@ -8,3 +8,4 @@ __pycache__/
 .venv/
 meeting-output/
 *.wav
+*.egg-info/
