@@ -43,6 +43,7 @@ from .mail_matrix import LABELS, Quadrant
 from .model_usage import track
 from .meeting_assignments import MeetingAssignments
 from . import meeting_assignment_telegram
+from . import demo_dayplan
 from .models import Action, Email, category_key, normalize
 from .morning import (
     COMMITMENTS_TITLE, MorningPlan, compact_text, day_label, humanize_dates, render_plan_summary, render_telegram_html,
@@ -767,7 +768,10 @@ class TelegramUI:
             await send_welcome(context.bot, chat)
             await send_plan(context.bot, chat, service, workspace=workspace)
         elif command == '/plan':
-            await send_plan(context.bot, chat, service, workspace=workspace)
+            if service.settings.demo and getattr(self, 'dayplan', None) and self.workspace:
+                await self.dayplan.publish(context.bot, fresh=True)
+            else:
+                await send_plan(context.bot, chat, service, workspace=workspace)
         elif command == '/ask':
             if arguments:
                 await self._ask(context.bot, chat, service, arguments[0])
@@ -1174,6 +1178,7 @@ class TelegramUI:
             await _text(bot, chat, f'Письмо ушло, а {followup["short"]} в Телеграм написать не вышло: {exc}')
             return
         LOG.info('demo followup sent %s %s', person.id, where)
+        await demo_dayplan.post_control(self, bot, service, person.name, followup['short'], followup['text'])
 
     async def _edit_mail(self, update: Update, context: Context, service: Service,
                          entry: MailInput, text: str) -> None:
@@ -1555,6 +1560,7 @@ def build_application(settings: Settings, transcribe: Transcribe | None = None, 
     app.add_handler(MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.VOICE, ui.edit))
     app.add_error_handler(report_error)
     meeting_assignment_telegram.register_handlers(app, ui)
+    ui.dayplan = demo_dayplan.register_handlers(app, ui)
     register_handlers(app, ui)
     return app
 

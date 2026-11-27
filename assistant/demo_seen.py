@@ -45,8 +45,22 @@ def mark_answered_seen(config: dict, subject: str) -> int:
     with imaplib.IMAP4_SSL('imap.yandex.ru', 993, timeout=20) as client:
         client.login(user, password)
         client.select('INBOX')
+        moved = False
         for uid, current in _headers(client, 'UNSEEN'):
-            if _bare(current) == target:
-                client.uid('store', uid, '+FLAGS', '(\\Seen)')
-                marked += 1
+            if _bare(current) != target:
+                continue
+            if _PREFIX.match(current):
+                # Копия ответа Ивана: SMTP не кладёт её в «Отправленные» — переносим туда сами.
+                client.uid('copy', uid, 'Sent')
+                client.uid('store', uid, '+FLAGS', '(\\Deleted \\Seen)')
+                moved = True
+            else:
+                client.uid('store', uid, '+FLAGS', '(\\Seen \\Answered)')
+            marked += 1
+        if moved:
+            client.expunge()
+            client.select('Sent')
+            for uid, current in _headers(client, 'UNSEEN'):
+                if _bare(current) == target:
+                    client.uid('store', uid, '+FLAGS', '(\\Seen)')
     return marked
