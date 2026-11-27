@@ -170,7 +170,10 @@ def render_mail_card(card: MailCard, organization: Organization, timezone: tzinf
         suffix = f':{argument}' if argument else ''
         return InlineKeyboardButton(label, callback_data=f'm:{action}:{key}{suffix}:{scope}')
 
+    from .proactive import demo_followup
+
     rows = []
+    followup = demo_followup(mail.id)
     author = sender(mail, organization)
     person = organization.resolve(response.assignee)
     name = compact_text(mail.from_name or (author.name if author else '') or 'Отправитель не указан', 75)
@@ -187,6 +190,8 @@ def render_mail_card(card: MailCard, organization: Organization, timezone: tzinf
         if response.edited and response.remembered is None:
             lines.append('Запомнить так отвечать на такие письма?')
             rows.append([button('Да', 'yes'), button('Нет', 'no')])
+        if followup and not person and not response.draft:
+            lines.append(f'📨 <b>{esc(followup["short"])} написал в Телеграм:</b> {esc(followup["text"])}')
         if _shorten(response.text, 3120) != response.text:
             rows.append([button('Весь итоговый текст', 'fullreply')])
         return '\n'.join(lines), InlineKeyboardMarkup(rows) if rows else None
@@ -222,6 +227,8 @@ def render_mail_card(card: MailCard, organization: Organization, timezone: tzinf
     reply_index = len(lines)
     if cc:
         lines.append(f'<b>Копия:</b> {esc(cc)}')
+    if followup and response.text and not person:
+        lines.append(f'📨 <b>И сразу напишу {esc(followup["short"])} в Телеграм:</b> {esc(followup["text"])}')
     if card.review and response.revision == 1:
         lines.append('✋ <b>Контрольный вопрос после правки:</b> отправить этот текст?')
     if draft and not person:
@@ -239,15 +246,16 @@ def render_mail_card(card: MailCard, organization: Organization, timezone: tzinf
         else:
             rows.append([button('Поправить', 'edit'), button('Отмена', 'back')])
     else:
+        send_label = f'✅ Отправить + {followup["short"]}' if followup and response.text else '✅ Отправить'
         if prefer_digest and not (response.text and ADDRESS.fullmatch(mail.reply_address)):
             rows.append([button('В сводку', 'reject'), button('✏️ Поправить', 'edit')])
         elif prefer_digest:
             # Ответ уже написан: главная кнопка — отправить его, сводка — запасной вариант.
-            rows.append([button('Сохранить черновик' if draft else '✅ Отправить', 'approve'),
+            rows.append([button('Сохранить черновик' if draft else send_label, 'approve'),
                          button('✏️ Поправить', 'edit')])
             rows.append([button('В сводку', 'reject')])
         elif person or ADDRESS.fullmatch(mail.reply_address):
-            rows.append([button('✅ Утвердить и поручить' if person else 'Сохранить черновик' if draft else '✅ Отправить', 'approve'),
+            rows.append([button('✅ Утвердить и поручить' if person else 'Сохранить черновик' if draft else send_label, 'approve'),
                          button('✏️ Поправить', 'edit')])
         rows.append([button('👉 Поручить другому', 'delegate')])
         if not prefer_digest:

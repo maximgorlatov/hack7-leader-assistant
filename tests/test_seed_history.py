@@ -132,7 +132,7 @@ def test_seed_topics_and_real_callback_dispatch(configured, tmp_path, task_actio
     async def answer(text, thread, card=None):
         if card is None:
             prompt = next(item for name, item in reversed(api.calls) if name == 'sendMessage')
-            assert prompt['reply_markup']['force_reply']
+            assert not prompt.get('reply_markup')
             card = api.messages[max(api.messages)]
         response = api.message(9999, thread, text, LEADER, reply_to_message=card)
         await app.process_update(Update.de_json({'update_id': len(api.calls), 'message': response}, app.bot))

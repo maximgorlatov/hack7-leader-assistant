@@ -238,7 +238,7 @@ class TelegramMeetingAssignments:
                     revision = plan.source_revision
                 prompt = ('Пришлите весь обновлённый список и день встречи, голосом или текстом.' if operation == 'edit'
                           else 'Назовите исполнителей, задачи и день следующей встречи, голосом или текстом.')
-                reply = await _plain(context.bot, chat, prompt, markup=ForceReply(selective=False))
+                reply = await _plain(context.bot, chat, prompt, markup=None)
                 context.chat_data[key] = (item, revision, reply.message_id, None, None)
         except (ValueError, CalendarError) as exc:
             await _text(context.bot, chat, str(exc))
@@ -309,7 +309,7 @@ class TelegramMeetingAssignments:
             await _plain(context.bot, target, card, markup=markup)
             context.chat_data.pop(key, None)
         except Clarify as exc:
-            reply = await _plain(context.bot, target, str(exc), markup=ForceReply(selective=False))
+            reply = await _plain(context.bot, target, str(exc), markup=None)
             context.chat_data[key] = (item, revision, reply.message_id, candidate, exc)
         except ValueError as exc:
             await _text(context.bot, target, str(exc))

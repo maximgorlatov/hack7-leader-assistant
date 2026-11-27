@@ -6,6 +6,7 @@ import os
 import hashlib
 import logging
 import re
+import sqlite3
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -825,7 +826,7 @@ class TelegramUI:
 
     async def _prompt(self, update: Update, bot: Bot, chat: Target, context: Context, intent: tuple, prompt: str) -> None:
         message = await _send(bot, chat, escape(prompt), parse_mode=ParseMode.HTML,
-                              reply_markup=ForceReply(selective=False))
+                              reply_markup=None)
         context.chat_data[self.state_key(update, 'edit', target=chat)] = (*intent, message.message_id)
 
     async def _ask(self, bot: Bot, chat: Target, service: Service, question: str) -> None:
@@ -1118,8 +1119,43 @@ class TelegramUI:
             if operation == 'approve':
                 await asyncio.to_thread(service.flush_demo_mail)
             await paint()
+            if operation == 'approve' and not card.response.draft and card.response.finished:
+                await self._demo_followup(context.bot, chat, service, card)
         else:
             await paint()
+
+    async def _demo_followup(self, bot: Bot, chat: Target, service: Service, card: MailCard) -> None:
+        # Обещание из ответа клиенту («я ему сейчас напишу») агент выполняет сам, сразу после «Отправить».
+        from .proactive import demo_followup
+
+        followup = demo_followup(card.mail.id)
+        person = service.organization().resolve(followup['name']) if followup else None
+        if person is None or card.response.assignee:
+            return
+        configured = {owner: chat_id for chat_id, owner in self.settings.chats().items()}
+        telegram_chat = configured.get(person.id)
+        if telegram_chat is None:
+            try:
+                with service.database() as db:
+                    row = db.execute('SELECT telegram_chat_id FROM voice_people WHERE person=?', (person.id,)).fetchone()
+                telegram_chat = row[0] if row else None
+            except sqlite3.Error:
+                telegram_chat = None
+        text = f'{followup["text"]}\n\nИван Петров'
+        try:
+            if telegram_chat is not None:
+                await _send(bot, telegram_chat, text, parse_mode=None)
+                where = 'в личку'
+            elif self.workspace and self.workspace.team is not None:
+                await _send(bot, self.workspace.team, f'Кому · {person.name}\n{text}', parse_mode=None)
+                where = 'в «Команду»'
+            else:
+                return
+        except TelegramError as exc:
+            LOG.warning('demo followup failed: %s', exc)
+            await _text(bot, chat, f'Письмо ушло, а {followup["short"]} в Телеграм написать не вышло: {exc}')
+            return
+        LOG.info('demo followup sent %s %s', person.id, where)
 
     async def _edit_mail(self, update: Update, context: Context, service: Service,
                          entry: MailInput, text: str) -> None:

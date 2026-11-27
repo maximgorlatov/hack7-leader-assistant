@@ -34,6 +34,20 @@ def demo_reply(email_id: str) -> str:
         return ''
 
 
+def demo_followup(email_id: str) -> dict:
+    # Демо: после «Отправить» агент сам пишет ответственному в Телеграм то, что Иван обещал клиенту.
+    path = Path('.runtime/seed_followups.json')
+    if not path.is_file():
+        return {}
+    try:
+        item = json.loads(path.read_text(encoding='utf-8')).get(email_id) or {}
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(item, dict) or not item.get('name') or not item.get('text'):
+        return {}
+    return {'name': str(item['name']), 'short': str(item.get('short') or item['name']), 'text': str(item['text'])}
+
+
 def reply_draft(email: Email, decision: Decision) -> str:
     if text := demo_reply(email.id):
         return text
