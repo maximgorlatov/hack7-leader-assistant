@@ -27,9 +27,6 @@ from openpyxl.utils import get_column_letter
 DATE = "27.11.2026"
 RATE_DATE = "26.11.2026"
 TEMPLATE_TITLE = "ИИкузница 2026 — калькулятор экономики решения"
-TEMPLATE_HINT = ("Строка на каждый шаг агента, который вызывает модель. Токены — по замеру на вашем демо. "
-                 "Цена — за 1 млн токенов (если в прайсе за 1000 — умножьте на 1000). Своя модель на своих "
-                 "серверах: цена 0, затраты на серверы опишите в комментарии.")  # шаблон организатора: курс ЦБ РФ на 26.11.2026
 DIGITS = "#,##0.00"
 COST = "#,##0.0000"
 SONNET = "Claude Sonnet 5"
@@ -340,17 +337,21 @@ def clone_template(book, base, title):
 def populate_template(w, key, giga=False):
     m = "'Токены'!"
     t = "'Тарифы'!"
-    if w.title == "Расчёт":  # лист организатора — с его заголовком и подсказкой
-        w["A1"] = TEMPLATE_TITLE
-        w["A6"] = TEMPLATE_HINT
-    else:
-        w["A1"] = TEMPLATE_TITLE + " · " + w.title
+    if w.title == "Расчёт":
+        w["I3"] = f"={t}B2"
+        entry = ("Классификация письма", SONNET, 1, f"=ROUNDUP({m}D4,0)", f"={m}B14", f"={t}B4", f"={t}B5", "$")
+        for col, value in enumerate(entry, 1):
+            w.cell(9, col, value)
+        w["A17"] = "Цена при одном вызове. Правила и подтверждения могут обработать письмо без модели."
+        w["A18"] = "Claude оценён по тарифу прямого API, с объёмами из локальной токенизации."
+        w["A19"] = "Источники цен и описание допущений на листах «Тарифы» и «Сводка»."
+        return
+    w["A1"] = TEMPLATE_TITLE + " · " + w.title
     w["A3"] = f"Курс доллара — курс ЦБ РФ на {RATE_DATE}, ₽ за 1 $ (нужен, если цена модели в $) →"
     w["I3"] = f"={t}B2"
     w["I3"].number_format = "0.0000"
     w.sheet_view.showGridLines = False
-    if w.title != "Расчёт":
-        w["A6"] = "Один запрос = один указанный сценарий. Жёлтые ячейки заполняются из листов «Токены» и «Тарифы»."
+    w["A6"] = "Один запрос = один указанный сценарий. Жёлтые ячейки заполняются из листов «Токены» и «Тарифы»."
     for cells in ("A1:J1", "A2:J2", "A3:H3", "A5:J5", "A6:J6", "A16:J16"):
         w.merge_cells(cells)
     w.row_dimensions[1].height = 24
@@ -440,7 +441,8 @@ def cost_sheet(w, pairs):
         minutes = {"email": "='Неделя'!B7", "protocol": "='Неделя'!B8", "plan": "='Неделя'!B9",
                    "reply": None, "meeting": "='Неделя'!B8+'Неделя'!B10"}[key]
         labor = f"=D{idx}*'Неделя'!B2/60" if minutes else None
-        w.append((label, f"='{a}'!I27", f"='{b}'!I27", minutes, labor))
+        claude_total = "I13" if key == "email" else "I27"
+        w.append((label, f"='{a}'!{claude_total}", f"='{b}'!I27", minutes, labor))
     w.append(("Письмо · среднее по маршрутизации датасета", "=B2*'Токены'!B16", "=C2*'Токены'!B16"))
     w.append(("Один час работы, ₽", "='Неделя'!B2"))
     w.append([])
@@ -469,13 +471,19 @@ def cost_sheet(w, pairs):
     w.print_area = "A1:E16"
 
 
-def weekly_sheet(w, profile):
+def hours_formula(mail, protocols, plans, delegated):
+    return f"({mail}*$B$7+{protocols}*$B$8+{plans}*$B$9+{delegated}*$B$10)/60"
+
+
+def weekly_sheet(w, customer):
+    profile = customer["assumptions"]
+    mail, autonomous = customer["mail_total"], customer["mail_autonomous"]
     rows = [
         ("Модель недели одного руководителя", "Значение", "", ""),
         ("Рабочий час руководителя, ₽ (допущение YAML)", profile["employee_hour_rub"]),
         ("Рабочих дней в неделю (допущение)", 5),
         ("Доля писем, передаваемых модели (датасет)", "='Токены'!B16"),
-        ("Доля писем без участия руководителя (база)", "='Токены'!B23/'Токены'!B2"),
+        (f"Доля писем без участия руководителя (база) — по неделе заказчика на стенде: {autonomous} из {mail}", "=C37/B37"),
         ("Ставка и нормативы взяты из profiles/ivan_petrov.yaml",),
         ("Минут на разбор письма", profile["minutes_per_email"]),
         ("Минут на протокол", profile["minutes_per_protocol"]),
@@ -484,13 +492,13 @@ def weekly_sheet(w, profile):
         ("Минут на напоминание", profile["minutes_per_reminder"]),
         ("Делегированных встреч, профиль по умолчанию", profile["delegated_meetings_per_week"]),
         ("Встреч с аватаром, допущение альтернативы", 5),
-        ("Напоминаний, оценка нагрузки", 0),
+        ("Напоминаний, оценка нагрузки", 0, None, "За пределами оценки освобождённого времени"),
         ("Показатели недели", "50 писем/день", "100 писем/день", "Как читать"),
         ("Писем в день", 50, 100, "Диапазон из ТЗ"),
         ("Встреч в неделю", 25, 40, "Диапазон из ТЗ, каждая по часу"),
         ("Писем в неделю", None, None, "Входящий поток и 5 рабочих дней"),
         ("Планов в неделю", None, None, "По одному на рабочий день"),
-        ("Часы ручной работы в бюджете", None, None, "Письма, протоколы, планы и заданные напоминания"),
+        ("Часы ручной работы в бюджете", None, None, "Все письма, протоколы, планы и делегированные встречи"),
         ("Стоимость ручной работы, ₽", None, None, "По ставке профиля"),
         ("Claude, базовая неделя, ₽", None, None, "Протоколы по файлу, стоимость почты с учётом маршрутизации"),
         ("Почта GigaChat, базовая неделя, ₽", None, None, "Встречи на Claude. Без месячного минимума"),
@@ -505,6 +513,11 @@ def weekly_sheet(w, profile):
         ("Почта GigaChat, неделя с аватаром, ₽", None, None, "Встречи на Claude. Без месячного минимума"),
         ("Освобождается, неделя с аватаром, ч", None, None, "Допускаем делегирование выбранных встреч"),
         ("Стоимость освобождённого времени, ₽", None, None, "Часы × ставка"),
+        (),
+        ("Факт на стенде", "Писем", "Без руководителя", "Период", "Протоколов", "Планов", "Часы"),
+        ("Неделя заказчика на стенде", mail, autonomous,
+         f'{customer["week_start"]:%d}–{customer["through"]:%d.%m.%Y}', customer["protocols"],
+         customer["plans"], "=" + hours_formula("C37", "E37", "F37", "$B$12")),
     ]
     for row in rows:
         w.append(row)
@@ -512,49 +525,58 @@ def weekly_sheet(w, profile):
         formulas = {
             18: f"{c}16*$B$3",
             19: "$B$3",
-            20: f"({c}18*$B$7+{c}17*$B$8+{c}19*$B$9+$B$14*$B$11)/60+$B$12*$B$10/60",
+            20: hours_formula(f"{c}18", f"{c}17", f"{c}19", "$B$12"),
             21: f"{c}20*$B$2",
             22: f"{c}18*$B$4*'Сводка'!$B$2+{c}17*'Сводка'!$B$3+{c}19*'Сводка'!$B$4",
             23: f"{c}18*$B$4*'Сводка'!$C$2+{c}17*'Сводка'!$C$3+{c}19*'Сводка'!$C$4",
             24: f"{c}22+{c}18*(1-$B$4)*'Сводка'!$B$2",
             25: f"{c}23+{c}18*(1-$B$4)*'Сводка'!$C$2",
-            26: f"({c}18*$B$5*$B$7+{c}17*$B$8+{c}19*$B$9+$B$14*$B$11+$B$12*$B$10)/60",
+            26: hours_formula(f"{c}18*$B$5", f"{c}17", f"{c}19", "$B$12"),
             27: f"{c}26*$B$2",
             28: f"{c}21-{c}27+{c}22",
             29: f"{c}21-{c}27+{c}23",
             30: f"MIN({c}17,$B$13)",
             31: f"{c}22+{c}30*('Сводка'!$B$6-'Сводка'!$B$3)",
             32: f"{c}23+{c}30*('Сводка'!$C$6-'Сводка'!$C$3)",
-            33: f"{c}26+({c}30-$B$12)*$B$10/60",
+            33: hours_formula(f"{c}18*$B$5", f"{c}17", f"{c}19", f"{c}30"),
             34: f"{c}33*$B$2",
         }
         for row, formula in formulas.items():
             w[f"{c}{row}"] = "=" + formula
-    table(w, (62, 20, 20, 63), extra_headers=(15,))
+    table(w, (62, 20, 20, 63, 16, 14, 12), extra_headers=(15, 36))
+    w.row_dimensions[5].height = 36
     for row in (4, 5):
         w[f"B{row}"].number_format = "0.0%"
-    w.print_area = "A1:D34"
+    w.print_area = "A1:G37"
 
 
-def build(template, output, measures):
-    book = load_workbook(template)
+def reuse_token_sheet(source, target):
+    for row in source.iter_rows():
+        for cell in row:
+            dest = target.cell(cell.row, cell.column, cell.value)
+            dest.font = copy(cell.font)
+            dest.fill = copy(cell.fill)
+            dest.alignment = copy(cell.alignment)
+            dest.number_format = cell.number_format
+    for key, dimension in source.column_dimensions.items():
+        target.column_dimensions[key].width = dimension.width
+    for key, dimension in source.row_dimensions.items():
+        target.row_dimensions[key].height = dimension.height
+    target.freeze_panes = source.freeze_panes
+    target.sheet_view.showGridLines = source.sheet_view.showGridLines
+    page_layout(target)
+    target["G6"] = "Исходный бюджет входа за час, сохранён для оценки"
+    target["G8"] = "Исходный бюджет контекста реплики, сохранён для оценки"
+    target["G9"] = "Исходный бюджет выхода, сохранён для оценки"
+
+
+def build(template, organizer, output, measures, customer):
+    book = load_workbook(organizer)
     base = book["Расчёт"]
-    base["A1"] = base["A1"].value.removesuffix(" · Расчёт")
-    tokens = None
-    if measures is None:
-        tokens = book["Токены"]
-        weekly = book["Неделя"]
-        keys = ("minutes_per_email", "minutes_per_protocol", "minutes_per_plan",
-                "minutes_per_meeting", "minutes_per_reminder", "delegated_meetings_per_week")
-        profile = {"employee_hour_rub": weekly["B2"].value,
-                   **{key: weekly.cell(row, 2).value for row, key in enumerate(keys, 7)}}
-        tokens["G6"] = "Исходный бюджет входа за час, сохранён для оценки"
-        tokens["G8"] = "Исходный бюджет контекста реплики, сохранён для оценки"
-        tokens["G9"] = "Исходный бюджет выхода, сохранён для оценки"
-    else:
-        profile = measures["profile"]
+    if "A27:H27" in base.merged_cells:
+        raise ValueError("Укажите исходный шаблон организатора через --organizer-template.")
     for sheet in list(book):
-        if sheet not in (base, tokens):
+        if sheet is not base:
             book.remove(sheet)
     pairs = {}
     layouts = []
@@ -569,12 +591,18 @@ def build(template, output, measures):
         populate_template(a, key)
         if b is not a:
             populate_template(b, key, giga=True)
-    cost_sheet(book.create_sheet("Сводка", 0), pairs)
-    weekly_sheet(book.create_sheet("Неделя", 1), profile)
-    rates_sheet(book.create_sheet("Тарифы", 2))
-    if tokens is None:
-        token_sheet(book.create_sheet("Токены", 3), measures)
-    book.move_sheet("Расчёт", offset=-book.index(book["Расчёт"]))  # первым — лист по шаблону организатора
+    cost_sheet(book.create_sheet("Сводка", 1), pairs)
+    weekly_sheet(book.create_sheet("Неделя", 2), customer)
+    rates_sheet(book.create_sheet("Тарифы", 3))
+    tokens = book.create_sheet("Токены", 4)
+    if measures is None:
+        source = load_workbook(template)
+        reuse_token_sheet(source["Токены"], tokens)
+        source.close()
+    else:
+        token_sheet(tokens, measures)
+    tokens["A23"] = f'Писем без решения в офлайн-проверке (из всех {tokens["B2"].value})'
+    tokens["G23"] = "Справочно · отдельно от выборки недели заказчика"
     book.active = 0
     book.calculation = CalcProperties(calcMode="auto", fullCalcOnLoad=True)
     book.save(output)
@@ -617,11 +645,51 @@ def cache_values(output, converter):
         (work / "cached.xlsx").replace(output)
 
 
+def customer_week(project, materials, template, output):
+    # The system Python builds the XLSX. Use the app interpreter for the offline replay.
+    candidates = (project / ".venv/bin/python", template.parent / ".venv/bin/python")
+    interpreter = next((str(path) for path in candidates if path.is_file()), sys.executable)
+    worker = """
+from contextlib import redirect_stdout
+from dataclasses import asdict
+from io import StringIO
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from assistant.demo import CUSTOMER_DEMO_DAY, run_day
+from assistant.models import DATASET
+from assistant.settings import Settings
+
+settings = Settings(profiles=Path(sys.argv[2]), state=Path('state'), demo=True,
+                    dataset=Path(sys.argv[3]) if sys.argv[3] else DATASET,
+                    confirm_expenses=True, managed_mail=True, mail_matrix=True)
+with redirect_stdout(StringIO()):
+    metrics = run_day(settings, pause=0, replay_day=CUSTOMER_DEMO_DAY)
+result = {key: metrics[key] for key in ('week_start', 'through', 'mail_total', 'mail_autonomous', 'protocols')}
+result.update(plans=metrics['minutes_counts']['plan'], assumptions=asdict(metrics['assumptions']))
+print(json.dumps(result, default=str))
+"""
+    with TemporaryDirectory(prefix=".customer-week-", dir=output.parent) as folder:
+        result = subprocess.run([
+            interpreter, "-B", "-c", worker, str(Path(__file__).resolve().parent),
+            str(project / "profiles"), str(materials / "dataset") if materials else "",
+        ], cwd=folder, env={}, check=True, capture_output=True, text=True)
+    customer = json.loads(result.stdout)
+    if not customer["mail_total"]:
+        raise ValueError("В срезе недели заказчика нет писем. Проверьте путь к датасету.")
+    for key in ("week_start", "through"):
+        customer[key] = date.fromisoformat(customer[key])
+    return customer
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", type=Path)
     parser.add_argument("--materials", type=Path)
     parser.add_argument("--template", type=Path, required=True)
+    parser.add_argument("--organizer-template", type=Path, help="Original, unfilled organizer workbook")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--measurements", type=Path)
     parser.add_argument("--reuse-volumes", action="store_true",
@@ -638,7 +706,14 @@ def main():
         measures = measure(args.project.resolve(), args.materials, lambda text: len(encoding.encode_ordinary(text)))
         if args.measurements:
             args.measurements.write_text(json.dumps(measures, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    build(args.template, args.output, measures)
+    template, output = args.template.resolve(), args.output.resolve()
+    organizer = args.organizer_template or template.parent.parent / "video/form/template_organizer.xlsx"
+    if args.organizer_template is None and not organizer.is_file():
+        organizer = template
+    project = (args.project or Path(__file__).resolve().parent).resolve()
+    materials = args.materials.resolve() if args.materials else None
+    customer = customer_week(project, materials, template, output)
+    build(template, organizer, output, measures, customer)
     if args.libreoffice:
         cache_values(args.output, args.libreoffice)
 

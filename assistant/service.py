@@ -2119,7 +2119,7 @@ class Service:
             self.validate_meeting_slot(db, start, end, extra=checked)
             checked.append(Event(title, start, end))
 
-    def approve_protocol(self, item: int, revision: int) -> str:
+    def approve_protocol(self, item: int, revision: int, *, deliver_calendar: bool = True) -> str:
         with self.database() as db, Registry(db, self.profile, HashEmbeddings()) as registry:
             with db:
                 db.execute('BEGIN IMMEDIATE')
@@ -2154,7 +2154,7 @@ class Service:
                     if recipients:
                         queue_mail(db, f'protocol:{item}', 'protocol', recipients,
                                    f'Протокол · {protocol.title}', row['body'], self.clock())
-                    invite = bool(events) and self.demo_invites_enabled()
+                    invite = bool(events) and deliver_calendar and self.demo_invites_enabled()
                     for index, (start, end, title) in enumerate(events):
                         queue_event(db, f'protocol:{item}:event:{index}', title, start, end,
                                     self.clock(), 'followup', recipients, invite=invite)
@@ -2185,13 +2185,13 @@ class Service:
         if already_approved:
             return 'Протокол уже утверждён. Локальная рассылка готова.'
         calendar_status = f'Встречи в календаре · {len(events)}.'
-        if events and self.settings.demo:
+        if events and deliver_calendar and self.settings.demo:
             try:
                 from .demo_dayplan import send_invites
                 send_invites({}, [(title, start, end) for start, end, title in events], group='protocol')
             except Exception as exc:  # noqa: BLE001
                 LOG.warning('google calendar failed: %s', exc)
-        if events:
+        if events and deliver_calendar:
             try:
                 self.flush_calendar()
             except CalendarError:
@@ -2275,6 +2275,7 @@ class Service:
                 'week_start': start, 'through': today,
                 'hours': round((mail['autonomous'] * assumption.minutes_per_email
                                 + minutes_by_kind['protocol']
+                                + minutes_by_kind['plan']
                                 + assumption.delegated_meetings_per_week * assumption.minutes_per_meeting) / 60, 2),
                 'tracked_hours': round(minutes / 60, 2), 'minutes_by_kind': minutes_by_kind,
                 'minutes_counts': {'mail': autonomous, 'protocol': len(protocols), 'plan': plans, 'reminder': reminders},

@@ -13,6 +13,7 @@ from .tasks import TaskRecord, read_tasks
 
 # The second day of the supplied snapshot is the demo's current day.
 SNAPSHOT_DAY = date(2026, 12, 8)
+CUSTOMER_DEMO_DAY = date(2026, 11, 27)
 SNAPSHOT_CALENDAR_ID = 'PRODID:-//Kuznitsa//Synthetic//RU'
 MONTH_NAMES = ('январь', 'февраль', 'март', 'апрель', 'май', 'июнь',
                'июль', 'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь')

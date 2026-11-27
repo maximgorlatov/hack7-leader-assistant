@@ -3,13 +3,14 @@ from __future__ import annotations
 import argparse
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from threading import Thread
 from time import monotonic, sleep
 from uuid import uuid4
 
 from .bot import metrics_text
+from .demo_data import CUSTOMER_DEMO_DAY, DemoData
 from .profile_store import atomic_write
 from .protocols import parse_protocol
 from .service import Service
@@ -41,13 +42,14 @@ def demo_summary(dataset: Path) -> tuple[str, str]:
     return 'Архитектура проекта · сценарий', f'- Команда подготовит {OLD} на следующую встречу.'
 
 
-def run_day(settings: Settings, *, pause: float = 4, manual: bool = False) -> None:
+def run_day(settings: Settings, *, pause: float = 4, manual: bool = False,
+            replay_day: date | None = None) -> dict:
     def show(text: str) -> None:
         print(text, flush=True)
 
     initial = Service(settings, settings.dataset_profile)
     zone = initial.profile.timezone
-    today = initial.today()
+    today = replay_day or initial.today()
 
     def stage(hour: int, minute: int = 0, day=today) -> datetime:
         return datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone)
@@ -104,7 +106,8 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False) -> No
         draft, rule = service.edit_protocol(draft.id, draft.revision, f'{OLD} => {NEW}')
         show(f'       Правка руководителя в сценарии · {rule}')
         sleep(pause)
-        show(f'11:05  {service.approve_protocol(draft.id, draft.revision)}')
+        approved = service.approve_protocol(draft.id, draft.revision, deliver_calendar=replay_day is None)
+        show(f'11:05  {approved}')
 
     clock.advance(stage(16))
     with service.registry() as registry:
@@ -125,8 +128,16 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False) -> No
     # Срез недели берёт оставшиеся письма из того же архива заказчика.
     end_of_replay = today + timedelta(days=3)
     service.ingest(stage(23, 59, end_of_replay))
-    show('\nСрез недели заказчика')
-    show(metrics_text(service.metrics(end_of_replay, since=earlier), legacy=True))
+    if replay_day is None:
+        metrics = service.metrics(end_of_replay, since=earlier)
+        show('\nСрез архива заказчика')
+        show(metrics_text(metrics, legacy=True))
+    else:
+        metrics = service.metrics(today)
+        hours = f'{metrics["hours"]:g}'.replace('.', ',')
+        show(f'\nСрез недели заказчика · {metrics["mail_autonomous"]} из {metrics["mail_total"]} писем '
+             f'без руководителя · {hours} ч')
+    return metrics
 
 
 def new_run(config: Settings) -> Settings:
@@ -160,10 +171,12 @@ def main() -> None:
     if not config.env().get('WEB_TOKEN'):
         parser.error('Задайте WEB_TOKEN в .env.')
     settings = new_run(config)
+    replay_day = (CUSTOMER_DEMO_DAY if not args.manual and DemoData(config.dataset, CUSTOMER_DEMO_DAY).is_snapshot
+                  else None)
 
     def replay() -> None:
         try:
-            run_day(settings, manual=args.manual)
+            run_day(settings, manual=args.manual, replay_day=replay_day)
         except (ValueError, OSError) as exc:
             print(f'Демо прервано. {exc}', flush=True)
 
@@ -173,7 +186,7 @@ def main() -> None:
         Thread(target=replay, daemon=True).start()
         yield
 
-    uvicorn.run(create_app(settings, lifespan=demo_lifespan), host=HOST, port=PORT)
+    uvicorn.run(create_app(settings, lifespan=demo_lifespan, replay_day=replay_day), host=HOST, port=PORT)
 
 
 if __name__ == '__main__':

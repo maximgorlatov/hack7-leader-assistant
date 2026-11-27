@@ -19,7 +19,7 @@ from telegram.constants import ParseMode
 
 from assistant import service as runtime
 from assistant.bot import TelegramUI, _scope, build_application, send_plan, tick_chat
-from assistant.demo import run_day
+from assistant.demo import CUSTOMER_DEMO_DAY, run_day
 from assistant.autonomy import DecisionKey, MailDecision
 from assistant.mail_cards import MailCard, MailResponse
 from assistant.models import Action, Email, Organization
@@ -113,8 +113,11 @@ def test_protocol_approval_learning_metrics_and_retry(settings, monkeypatch):
         registry.close(task.id, MORNING.date())
     followup = service.stage_protocol('meeting-2', 'Следующая встреча\nСверим дорожную карту.', ended, RECIPIENTS)
     assert 'Сверим план работ.' in followup.body
+    service.morning_sent(MORNING.date(), mark=True)
     metrics = service.metrics()
-    assert metrics['protocol_seconds'] == 19 and metrics['protocols'] == 2 and metrics['hours'] == .5
+    assert metrics['protocol_seconds'] == 19 and metrics['protocols'] == 2
+    assert metrics['minutes_counts']['plan'] == 1 and metrics['minutes_counts']['reminder'] > 0
+    assert metrics['hours'] == .67
     assert metrics['tasks']['closed_first'] == 1 and metrics['corrections'] == 1
     assert 'assignments_dispatched' in {event['kind'] for event in service.events()}
 
@@ -380,7 +383,7 @@ def test_yaml_profile_creation_edit_and_web_auth(settings):
             assert (await client.post('/profiles/new', data={**data, 'csrf': csrf})).status_code == 422
             page = await client.get('/?profile=pitch')
             assert '&lt;Новый руководитель&gt;' in page.text and 'Лента событий' in page.text
-            assert '1.33 ч' in page.text
+            assert '1,33 ч' in page.text
             form = await client.get('/profiles/pitch/edit')
             assert 'vip@example.org' in form.text and 'Фокус' in form.text
             assert 'name="operations_assignee" value="Директор по ИТ"' in form.text
@@ -437,3 +440,28 @@ def test_demo_replays_customer_data_without_network(settings, capsys):
     output = capsys.readouterr().out
     assert '50% (40/80)' in output and 'план работ' in output and '1/2' in output
     assert Service(demo, 'p01').metrics()['protocols'] == 2
+
+
+def test_customer_week_matches_web_dashboard(settings, monkeypatch):
+    def unexpected_calendar_delivery(*args, **kwargs):
+        pytest.fail('Срез заказчика должен создавать только локальные события календаря')
+
+    monkeypatch.setattr('assistant.demo_dayplan.send_invites', unexpected_calendar_delivery)
+    demo = replace(settings, demo=True, managed_mail=True, confirm_expenses=True, mail_matrix=True)
+    metrics = run_day(demo, pause=0, replay_day=CUSTOMER_DEMO_DAY)
+    assert metrics['week_start'] == date(2026, 11, 23) and metrics['through'] == CUSTOMER_DEMO_DAY
+    assert (metrics['mail_total'], metrics['mail_autonomous'], metrics['protocols']) == (32, 13, 2)
+    assert metrics['minutes_counts']['plan'] == 0 and metrics['hours'] == .93
+    app = create_app(demo, replay_day=CUSTOMER_DEMO_DAY)
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://stand') as client:
+            await client.post('/login', data={'token': 'demo-secret'})
+            page = await client.get('/dashboard?profile=p01')
+            assert page.status_code == 200
+            for text in ('23–27.11 (32 письма, 2 встречи)', '0,93 ч', '40,6%', '13 из 32',
+                         '13 писем × 2 мин', '2 протокола × 15 мин', '0 планов × 10 мин',
+                         '10,47–17,60 ч, calculation.xlsx'):
+                assert text in page.text
+
+    run_async(scenario())

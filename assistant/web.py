@@ -3,7 +3,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+from datetime import date
 from pathlib import Path
+from posixpath import normpath
+from xml.etree import ElementTree
+from zipfile import BadZipFile, ZipFile
 from zoneinfo import ZoneInfoNotFoundError
 
 import uvicorn
@@ -13,6 +17,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import FormData
 
+from .morning import _quantity
 from .profile import DEFAULT_ROUTES, TimeAssumptions, WEEKDAYS
 from .profile_store import Profiles
 from .recording_web import recorder_routes
@@ -35,6 +40,34 @@ TEMPLATES = Environment(
     loader=FileSystemLoader(Path(__file__).with_name('templates')),
     autoescape=select_autoescape(['html']),
 )
+TEMPLATES.filters['quantity'] = _quantity
+TEMPLATES.filters['ru_number'] = lambda value: f'{value:g}'.replace('.', ',')
+
+
+def weekly_projection(workbook: Path) -> tuple[str, str] | None:
+    """Read the two cached scenario results from the submission workbook."""
+    spreadsheet = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+    document_rels = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+    package_rels = 'http://schemas.openxmlformats.org/package/2006/relationships'
+    try:
+        with ZipFile(workbook) as archive:
+            book = ElementTree.fromstring(archive.read('xl/workbook.xml'))
+            sheet = book.find(f'.//{{{spreadsheet}}}sheet[@name="Неделя"]')
+            if sheet is None:
+                return None
+            relationship_id = sheet.attrib[f'{{{document_rels}}}id']
+            relations = ElementTree.fromstring(archive.read('xl/_rels/workbook.xml.rels'))
+            relation = relations.find(f'{{{package_rels}}}Relationship[@Id="{relationship_id}"]')
+            if relation is None:
+                return None
+            target = relation.attrib['Target']
+            path = target.lstrip('/') if target.startswith('/') else normpath(f'xl/{target}')
+            cells = ElementTree.fromstring(archive.read(path))
+            low, high = (float(cells.findtext(f'.//{{{spreadsheet}}}c[@r="{cell}"]/{{{spreadsheet}}}v') or '')
+                         for cell in ('B26', 'C26'))
+            return f'{low:.2f}'.replace('.', ','), f'{high:.2f}'.replace('.', ',')
+    except (OSError, BadZipFile, KeyError, ValueError, ElementTree.ParseError):
+        return None
 
 
 def form_values(data: dict) -> dict:
@@ -88,7 +121,7 @@ def apply_form(data: dict, form: FormData, *, create: bool) -> dict:
     return data
 
 
-def create_app(settings: Settings | None = None, *, lifespan=None) -> FastAPI:
+def create_app(settings: Settings | None = None, *, lifespan=None, replay_day: date | None = None) -> FastAPI:
     settings = (settings or Settings.load()).active()
     config = settings.env()
     token = config.get('WEB_TOKEN') or ''
@@ -98,6 +131,7 @@ def create_app(settings: Settings | None = None, *, lifespan=None) -> FastAPI:
     session = hmac.new(token.encode(), b'assistant-web-session', hashlib.sha256).hexdigest()
     csrf = hmac.new(token.encode(), b'assistant-web-csrf', hashlib.sha256).hexdigest()
     profiles = Profiles(settings)
+    projection = weekly_projection(Path(__file__).resolve().parents[1] / 'calculation.xlsx') if replay_day else None
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
     @app.middleware('http')
@@ -127,9 +161,11 @@ def create_app(settings: Settings | None = None, *, lifespan=None) -> FastAPI:
         selected = profile_id or (all_profiles[0].id if all_profiles else None)
         if selected not in {profile.id for profile in all_profiles}:
             raise HTTPException(404, 'Профиль не найден')
-        service = Service(settings, selected)
+        customer_day = replay_day if selected == settings.dataset_profile else None
+        service = Service(settings, selected, demo_day=customer_day)
         return dict(profiles=all_profiles, profile=service.profile,
-                    metrics=service.metrics(), events=service.events())
+                    metrics=service.metrics(customer_day), events=service.events(),
+                    customer_week=customer_day is not None, projection=projection if customer_day else None)
 
     def signed_in() -> RedirectResponse:
         response = RedirectResponse('/', status_code=303)
