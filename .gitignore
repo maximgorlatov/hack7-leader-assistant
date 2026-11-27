@@ -6,3 +6,5 @@ __pycache__/
 .venv/
 .runtime/
 .venv/
+meeting-output/
+*.wav
