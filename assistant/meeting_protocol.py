@@ -129,6 +129,25 @@ def include_dialog(folder: Path, segments: list[Segment]) -> list[Segment]:
     return [*segments, *additions] if additions else segments
 
 
+def _roster_hint() -> str:
+    """Team roster so open questions get a proposed owner (leader asked the agent to decide himself)."""
+    import csv
+    source = Path(__file__).resolve().parents[2] / 'materials_2611' / 'dataset' / 'org_structure.csv'
+    try:
+        with source.open(encoding='utf-8') as handle:
+            people = [f"{row['name']} — {row['position']}" for row in csv.DictReader(handle)
+                      if row.get('role_for_leader') != 'руководитель']
+    except (OSError, KeyError):
+        return ''
+    return (' Сотрудники компании: ' + '; '.join(people) + '. '
+            'Если на встрече вопрос прямо назван открытым или оставлен без исполнителя, '
+            'сам выбери по должности самого подходящего сотрудника из этого списка и добавь пункт в tasks: '
+            'text начни со слов «Открытый вопрос:», owner — имя сотрудника, '
+            'в конце text допиши «(исполнителя предложил агент: <почему, 3–6 слов>)». '
+            'Такой пункт не требует подтверждения на встрече, Иван утвердит его в Telegram. '
+            'В open_questions этот вопрос не дублируй.')
+
+
 def draft_protocol(transcript: dict, *, settings: dict | None = None) -> dict:
     instructions = (
         'Составь краткий черновик протокола по русской расшифровке. '
@@ -143,7 +162,7 @@ def draft_protocol(transcript: dict, *, settings: dict | None = None) -> dict:
         'В followups внеси только согласованные будущие встречи с явными временем начала и конца. '
         'Запиши время в ISO 8601 с часовым поясом. '
         'Не добавляй поручение из вопроса о статусе без нового соглашения.'
-    )
+    ) + _roster_hint()
     return meeting_json(instructions, json.dumps(transcript, ensure_ascii=False), _schema(),
                         settings=settings, step='Модель не подготовила полный структурированный протокол',
                         retry=True, validate=lambda draft: _render_draft(transcript, draft))

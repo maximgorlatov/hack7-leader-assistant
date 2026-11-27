@@ -240,7 +240,7 @@ def _answer_once(
             if not formatted:
                 raise ValueError('Пустой ответ после форматирования.')
         except (ProviderError, ValueError, TypeError, KeyError, AttributeError) as exc:
-            LOG.warning('Сбой собеседника %s (%s)', type(provider).__name__, type(exc).__name__)
+            LOG.warning('Сбой собеседника %s (%s): %s', type(provider).__name__, type(exc).__name__, str(exc)[:300])
             continue
         proactive = _proactive_offers(question, day_plan, waiting, (action,) if action else ())
         if action is not None:

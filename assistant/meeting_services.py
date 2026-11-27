@@ -211,7 +211,7 @@ class Voice:
         self.piper = None
         self.voice = voice
         self.speechkit_key = speechkit_key
-        self.cache_dir = cache_dir or Path('meeting-output/tts_cache_yandex125')
+        self.cache_dir = cache_dir or Path('meeting-output/tts_cache_yandex135')
 
     def say(self, text: str) -> bytes:
         start = time.monotonic()
@@ -256,7 +256,7 @@ class Voice:
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / 'voice.wav'
-            subprocess.run(['ffmpeg', '-v', 'error', '-i', 'pipe:0', '-filter:a', 'atempo=0.8333', '-ac', '1', '-ar', str(SAMPLE_RATE),
+            subprocess.run(['ffmpeg', '-v', 'error', '-i', 'pipe:0', '-filter:a', 'atempo=0.9', '-ac', '1', '-ar', str(SAMPLE_RATE),
                             '-c:a', 'pcm_s16le', str(out)], input=mp3, capture_output=True, timeout=30, check=True)
             return out.read_bytes()
 

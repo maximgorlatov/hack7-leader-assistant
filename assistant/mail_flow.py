@@ -167,6 +167,10 @@ class MailFlow:
 
         return sorted(actions, key=priority)
 
+    def ordered_mail(self) -> tuple[Email, ...]:
+        with self.service.database() as db:
+            return tuple(mail for _, mail, *_ in self._order(db, self.service._mail_groups(db)))
+
     @staticmethod
     def _lane(mark: MatrixMark | None) -> int:
         return (QUESTIONS if mark.question else mark.quadrant) if mark else 0

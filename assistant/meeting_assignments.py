@@ -319,6 +319,7 @@ class MeetingAssignments:
                 )
                 registry.approve(Protocol(file, title, now.date(), mentions))
                 tracker = service._followup(db)
+                demo_mail = service.demo_mail_enabled()
                 for i, task in enumerate(plan.tasks, 1):
                     task_id = f'{FOLLOWUP_PREFIX}{protocol}:{i}'
                     message = self._assignment_text(task, plan, title)
@@ -329,13 +330,17 @@ class MeetingAssignments:
                     db.execute('INSERT INTO voice_deliveries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)',
                                (task_id, protocol, task.person, task.name, registry_task, message, addresses[task.person],
                                 task_chat, task_thread))
+                    if demo_mail:
+                        queue_mail(db, f'{task_id}:mail', 'voice_assignment', (addresses[task.person],),
+                                   'Поручение и приглашение на встречу по ИИ-агентам', message, now)
                     tracker.start(task_id, task.text, task.person, short_name(task.name), due=min(plan.check, task.due))
 
                 names = ', '.join(dict.fromkeys(task.name for task in plan.tasks))
+                invite = service.demo_invites_enabled()
                 queue_event(db, f'voice:{protocol}:check', f'{CHECKPOINT_TITLE} — ждём ответы: {names}',
-                            plan.check, plan.check + _CHECK_DURATION, now, 'followup')
+                            plan.check, plan.check + _CHECK_DURATION, now, 'followup', invite=invite)
                 queue_event(db, f'voice:{protocol}:meeting', MEETING_TITLE, plan.start, plan.start + _DURATION, now,
-                            'followup', self._calendar_addresses(tuple(addresses.values())), rsvp=True)
+                            'followup', self._calendar_addresses(tuple(addresses.values())), rsvp=True, invite=invite)
                 db.execute('UPDATE voice_plans SET confirmed=1, report_chat=?, report_thread=? WHERE protocol=?',
                            (report_chat, report_thread, protocol))
                 service._event(db, 'assignments_dispatched', f'Подтверждено поручений со встречи · {len(plan.tasks)}')

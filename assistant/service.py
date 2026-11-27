@@ -832,7 +832,10 @@ class Service:
 
     def _mail_groups(self, db: sqlite3.Connection) -> dict[tuple[str, str, str], list[sqlite3.Row]]:
         groups = {}
+        seeded = self._seed_ids()
         for row in db.execute('SELECT * FROM mail_items ORDER BY id'):
+            if seeded and row['source_id'] not in seeded:
+                continue  # демо с живым ящиком: старые письма набора не склеиваются с засеянными
             groups.setdefault(mail_key(_email(row)), []).append(row)
         return groups
 
@@ -1006,7 +1009,23 @@ class Service:
             raise ValueError('В исходном наборе нет писем.')
         through = max(email.received.replace(tzinfo=email.received.tzinfo or self.profile.timezone) for email in emails)
         self.ingest(through, emails=emails, reset_matrix_demo=True)
+        if self._seed_ids():
+            # Новый дубль: ответы прошлых дублей не считаются, все засеянные письма снова ждут разбора.
+            with self.database() as db:
+                items = [row[0] for row in db.execute('SELECT item FROM mail_matrix_demo')]
+                for item in items:
+                    db.execute("UPDATE mail_items SET resolution=NULL WHERE id=? AND resolution NOT IN "
+                               "('matrix_routine', 'matrix_digest')", (item,))
+                    for table in ('mail_card_responses', 'mail_queue_order'):
+                        db.execute(f'DELETE FROM {table} WHERE item=?', (item,))
+                self._apply_mail_matrix(db)
         return len(emails)
+
+    def _seed_ids(self) -> set[str]:
+        seeded = Path('.runtime/seed_mail.json')
+        if not (self.settings.demo and self.settings.env().get('ASSISTANT_SEED_TO') and seeded.is_file()):
+            return set()
+        return set(json.loads(seeded.read_text(encoding='utf-8')))
 
     def _replace_demo_batch(self, db, pending, day: date) -> int:
         cycle = db.execute('SELECT coalesce(max(cycle), 0) + 1 FROM mail_matrix_demo').fetchone()[0]

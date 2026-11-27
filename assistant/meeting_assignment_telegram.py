@@ -228,6 +228,7 @@ class TelegramMeetingAssignments:
                 context.chat_data.pop(key, None)
                 with suppress(TelegramError):
                     await query.edit_message_reply_markup(reply_markup=None)
+                await asyncio.to_thread(service.flush_demo_mail)
                 await drain(context.bot, service, workspace=workspace, protocol=item)
             else:
                 if operation == 'edit':

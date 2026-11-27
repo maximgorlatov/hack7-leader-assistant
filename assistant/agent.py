@@ -718,7 +718,7 @@ def answer_with_agent(service: Service, question: str, providers: tuple[ChatProv
             return AgentReply(str(exc), attachment_ok=False)
         except (ProviderError, subprocess.SubprocessError, OSError, ValueError, TypeError, KeyError,
                 AttributeError) as exc:
-            LOG.warning('Сбой агента Claude (%s)', type(exc).__name__)
+            LOG.warning('Сбой агента Claude (%s): %s', type(exc).__name__, str(exc)[:500])
             if options.progress:
                 options.progress('Готовлю ответ в резервном режиме…')
 

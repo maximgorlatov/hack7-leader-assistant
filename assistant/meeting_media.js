@@ -2,8 +2,8 @@
     if (location.origin !== config.origin) return;
 
     const canvas = document.createElement("canvas");
-    canvas.width = 640;
-    canvas.height = 360;
+    canvas.width = 1280;
+    canvas.height = 720;
     const paint = canvas.getContext("2d", { alpha: false });
     const peers = new Set();
     const microphoneTracks = new Set();
@@ -87,17 +87,17 @@
         paint.fillStyle = "#202936";
         paint.fillRect(0, 0, canvas.width, canvas.height);
         paint.globalAlpha = 1;
-        paint.drawImage(portraits[blink ? 4 : steps[base]], 140, 0, 360, 360);
+        paint.drawImage(portraits[blink ? 4 : steps[base]], 280, 0, 720, 720);
         if (!blink && mix > 0.02 && base + 1 < steps.length) {
             paint.globalAlpha = mix;
-            paint.drawImage(portraits[steps[base + 1]], 140, 0, 360, 360);
+            paint.drawImage(portraits[steps[base + 1]], 280, 0, 720, 720);
             paint.globalAlpha = 1;
         }
         paint.fillStyle = "#132033";
-        paint.fillRect(18, 310, 170, 34);
+        paint.fillRect(36, 620, 340, 68);
         paint.fillStyle = "#fff";
-        paint.font = "bold 16px system-ui, sans-serif";
-        paint.fillText("ИИ-агент", 30, 332);
+        paint.font = "bold 32px system-ui, sans-serif";
+        paint.fillText("ИИ-агент", 60, 664);
     }
 
     async function startVideo() {
