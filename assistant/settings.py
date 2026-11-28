@@ -12,6 +12,7 @@ from dotenv import dotenv_values
 from .models import DATASET
 
 PROFILE_ID = re.compile(r'[a-z][a-z0-9_-]{0,39}')
+DEMO_DATASET = Path('demo_dataset')
 EXTERNAL_SETTINGS = (
     'ASSISTANT_PROFILES', 'ASSISTANT_STATE', 'ASSISTANT_DEMO_STATE', 'ASSISTANT_DATASET', 'ASSISTANT_DATASET_PROFILE',
     'WEB_TOKEN', 'WEB_COOKIE_SECURE', 'DEEPGRAM_API_KEY', 'DEEPGRAM_API_KEY_2', 'SPEECHKIT_API_KEY',
@@ -60,15 +61,18 @@ class Settings:
     @classmethod
     def load(cls, env_file: Path = Path('.env'), *, demo: bool = False) -> Settings:
         config = cls(env_file=env_file).env()
+        topics = Path('topics_group.json')
+        if not topics.is_file():
+            topics = Path('topics_group.example.json')
         return cls(
             env_file=env_file,
             profiles=Path(config.get('ASSISTANT_PROFILES') or 'profiles'),
             state=Path(config.get('ASSISTANT_DEMO_STATE' if demo else 'ASSISTANT_STATE')
                        or ('.runtime/demo' if demo else '.runtime/live')),
-            dataset=Path(config.get('ASSISTANT_DATASET') or DATASET),
+            dataset=Path(config.get('ASSISTANT_DATASET') or (DEMO_DATASET if demo else DATASET)),
             dataset_profile=checked_id(config.get('ASSISTANT_DATASET_PROFILE') or 'p01'),
             demo=demo,
-            topics=Path(config.get('ASSISTANT_TOPICS') or 'topics_group.json'),
+            topics=Path(config.get('ASSISTANT_TOPICS') or topics),
             topic_owner=int(config.get('ASSISTANT_TOPIC_OWNER') or '100000001'),
             meeting_output=Path(config.get('ASSISTANT_MEETING_OUTPUT') or 'meeting-output'),
             managed_mail=True,

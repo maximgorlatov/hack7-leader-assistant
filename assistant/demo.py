@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from secrets import token_urlsafe
 from threading import Thread
 from time import monotonic, sleep
 from uuid import uuid4
@@ -65,12 +66,18 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False,
     clock = DemoClock(stage(8, 30), fixed=fixed)
     service = Service(settings, initial.profile.id, clock=clock, demo_day=replay_day)
     profile = service.profile
-    title, excerpt = demo_summary(service.dataset)
+    synthetic = service.dataset_view().is_synthetic
+    recurring_owner, closed_owner, first_owner = 'Алексей Новиков', 'Ольга Смирнова', 'Анна Волкова'
+    if synthetic:
+        title, excerpt = 'Пробная партия светильников', f'- Команда подготовит {OLD} для выпуска пробной партии.'
+        recurring_owner, closed_owner, first_owner = 'Глеб Искров', 'Мира Листова', 'Нина Берестова'
+    else:
+        title, excerpt = demo_summary(service.dataset)
     recurring = 'Сверить прогноз продаж SMB'
     earlier = today - timedelta(days=1)
     closed = 'Согласовать набор показателей'
-    history = f'Планирование SMB\n## Поручения\n- [ ] Алексей Новиков: {recurring}\n- [ ] Ольга Смирнова: {closed}'
-    second = f'Итоги SMB\n## Поручения\n- [x] Ольга Смирнова: {closed}'
+    history = f'Планирование SMB\n## Поручения\n- [ ] {recurring_owner}: {recurring}\n- [ ] {closed_owner}: {closed}'
+    second = f'Итоги SMB\n## Поручения\n- [x] {closed_owner}: {closed}'
     with service.registry() as registry:
         registry.approve(parse_protocol(history, 'demo/history-1', meeting_day=earlier - timedelta(days=2)))
         registry.approve(parse_protocol(second, 'demo/history-2', meeting_day=earlier))
@@ -98,8 +105,8 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False,
     tomorrow = today + timedelta(days=1)
     first = 'Подготовить сводку по требованиям'
     protocol = (f'{title}\n\n## Обсудили\n{excerpt}\n\n## Поручения\n'
-                f'- [ ] Алексей Новиков: {recurring}; срок: {tomorrow}\n'
-                f'- [ ] Анна Волкова: {first}; срок: {today}\n\n'
+                f'- [ ] {recurring_owner}: {recurring}; срок: {tomorrow}\n'
+                f'- [ ] {first_owner}: {first}; срок: {today}\n\n'
                 f'Встреча: {tomorrow}T11:00 | {tomorrow}T11:30 | Сверка архитектуры')
     recipients = ('p04@company.example', 'p07@company.example')
     draft = service.stage_protocol('demo-architecture', protocol, ended, recipients,
@@ -119,7 +126,8 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False,
         sleep(pause)
         if fixed:
             clock.advance(stage(11, 5))
-        approved = service.approve_protocol(draft.id, draft.revision, deliver_calendar=replay_day is None)
+        approved = service.approve_protocol(draft.id, draft.revision,
+                                            deliver_calendar=not synthetic and replay_day is None)
         show(f'11:05  {approved}')
 
     clock.advance(stage(16))
@@ -141,10 +149,14 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False,
         show(f'17:00  Следующий черновик уже использует «{NEW}».')
     if not manual:
         show(f'       Черновик #{next_draft.id} оставлен на утверждение.')
-    # Срез недели берёт оставшиеся письма из того же архива заказчика.
+    # Дочитываем письма, которые пришли после последнего шага сценария.
     end_of_replay = today + timedelta(days=3)
     service.ingest(stage(23, 59, end_of_replay))
-    if replay_day is None:
+    if synthetic:
+        metrics = service.metrics(today)
+        show('\nСрез синтетического примера')
+        show(metrics_text(metrics))
+    elif replay_day is None:
         metrics = service.metrics(end_of_replay, since=earlier)
         show('\nСрез архива заказчика')
         show(metrics_text(metrics, legacy=True))
@@ -164,7 +176,7 @@ def new_run(config: Settings) -> Settings:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description='Ускоренный день руководителя на данных заказчика')
+    parser = argparse.ArgumentParser(description='Ускоренный день руководителя')
     parser.add_argument('--web', action='store_true', help='Запустить стенд на 127.0.0.1:18081')
     parser.add_argument('--manual', action='store_true', help='Ожидать ручной правки и утверждения в Telegram')
     args = parser.parse_args()
@@ -173,6 +185,9 @@ def main() -> None:
         parser.error('Для --manual привяжите личный chat_id к профилю данных в .env и запустите assistant.bot --demo.')
     if not (config.dataset / 'inbox.csv').is_file():
         parser.error('Укажите каталог с inbox.csv в ASSISTANT_DATASET.')
+    data = DemoData(config.dataset, CUSTOMER_DEMO_DAY)
+    if data.is_synthetic:
+        print('Данные демо: синтетический пример из demo_dataset/.', flush=True)
     if not args.web:
         try:
             run_day(new_run(config), manual=args.manual)
@@ -184,11 +199,14 @@ def main() -> None:
 
     from .web import HOST, PORT, create_app
 
-    if not config.env().get('WEB_TOKEN'):
-        parser.error('Задайте WEB_TOKEN в .env.')
+    web_token = config.env().get('WEB_TOKEN')
+    local_token = None
+    if not web_token:
+        if not data.is_synthetic:
+            parser.error('Задайте WEB_TOKEN в .env.')
+        local_token = web_token = token_urlsafe(24)
     settings = new_run(config)
-    replay_day = (CUSTOMER_DEMO_DAY if not args.manual and DemoData(config.dataset, CUSTOMER_DEMO_DAY).is_snapshot
-                  else None)
+    replay_day = CUSTOMER_DEMO_DAY if not args.manual and data.is_snapshot else None
 
     def replay() -> None:
         try:
@@ -199,10 +217,13 @@ def main() -> None:
     @asynccontextmanager
     async def demo_lifespan(_app):
         print(f'Стенд: http://{HOST}:{PORT} · после сценария выход по Ctrl+C.', flush=True)
+        if local_token:
+            print(f'Токен этого запуска: {local_token}', flush=True)
         Thread(target=replay, daemon=True).start()
         yield
 
-    uvicorn.run(create_app(settings, lifespan=demo_lifespan, replay_day=replay_day), host=HOST, port=PORT)
+    uvicorn.run(create_app(settings, lifespan=demo_lifespan, replay_day=replay_day, web_token=web_token),
+                host=HOST, port=PORT)
 
 
 if __name__ == '__main__':

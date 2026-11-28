@@ -8,14 +8,14 @@ from assistant.eval_triage import (
     LabeledEmail, evaluate_rows, fit_training, leave_one_template_out, read_labeled,
     safety_violations, split_random, split_stratified, template,
 )
-from assistant.models import DATASET, DEFAULT_PROFILE, Action, Email, Organization, Proposal
+from assistant.models import DEFAULT_PROFILE, Action, Email, Organization, Proposal
 from assistant.profile import load_profile
 from assistant.providers import StubProvider, build_prompt
 from assistant.triage import Mode, Triage
 
 
-def test_real_holdout_is_reproducible_and_does_not_share_templates():
-    data = read_labeled(DATASET / 'inbox.csv')
+def test_real_holdout_is_reproducible_and_does_not_share_templates(customer_dataset):
+    data = read_labeled(customer_dataset / 'inbox.csv')
     split = split_stratified(data)
     assert split == split_stratified(list(reversed(data)), seed=42)
     assert len(split.train) == len(split.test) == 40
@@ -27,9 +27,9 @@ def test_real_holdout_is_reproducible_and_does_not_share_templates():
 
 
 @pytest.mark.parametrize('mode', list(Mode))
-def test_holdout_uses_only_train_examples_and_rules(mode):
-    split = split_stratified(read_labeled(DATASET / 'inbox.csv'))
-    organization = Organization.load(DATASET / 'org_structure.csv')
+def test_holdout_uses_only_train_examples_and_rules(customer_dataset, mode):
+    split = split_stratified(read_labeled(customer_dataset / 'inbox.csv'))
+    organization = Organization.load(customer_dataset / 'org_structure.csv')
     original = load_profile(DEFAULT_PROFILE)
     profile, examples = fit_training(split.train, original, organization)
     assert not profile.allowed_without_confirmation
@@ -70,8 +70,8 @@ def test_holdout_uses_only_train_examples_and_rules(mode):
 
 
 @pytest.mark.parametrize('mode', list(Mode))
-def test_random_halves_and_template_folds_keep_training_disjoint_and_approval_first(mode):
-    data = read_labeled(DATASET / 'inbox.csv')
+def test_random_halves_and_template_folds_keep_training_disjoint_and_approval_first(customer_dataset, mode):
+    data = read_labeled(customer_dataset / 'inbox.csv')
     halves = [split_random(data, seed) for seed in range(1, 6)]
     assert halves == [split_random(list(reversed(data)), seed) for seed in range(1, 6)]
     assert len({frozenset(row.email.id for row in fold.test) for fold in halves}) == 5
@@ -83,7 +83,7 @@ def test_random_halves_and_template_folds_keep_training_disjoint_and_approval_fi
     assert Counter(row.email.id for fold in folds for row in fold.test) == Counter(row.email.id for row in data)
 
     original = load_profile(DEFAULT_PROFILE)
-    org = Organization.load(DATASET / 'org_structure.csv')
+    org = Organization.load(customer_dataset / 'org_structure.csv')
     provider = StubProvider() if mode == Mode.HYBRID else None
     for split in halves + folds:
         test_templates = {template(row.email) for row in split.test}
@@ -99,8 +99,7 @@ def test_random_halves_and_template_folds_keep_training_disjoint_and_approval_fi
                 assert row.decision.action == row.expected
 
 
-def test_modes_and_monotonic_approval_with_untrusted_provider():
-    organization = Organization.load(DATASET / 'org_structure.csv')
+def test_modes_and_monotonic_approval_with_untrusted_provider(organization):
     original = load_profile(DEFAULT_PROFILE)
     mail = Email('a', datetime(2026, 1, 1), 'Мария', 'p06@company.example', 'подчинённый',
                  'p01@company.example', 'Сводка инфраструктуры', 'Промежуточный статус проекта', 'статус')
@@ -127,10 +126,9 @@ def test_modes_and_monotonic_approval_with_untrusted_provider():
         assert unsafe.classify(protected).action == Action.ASK
 
 
-def test_default_policy_classifies_new_mail_and_resolves_organization_routes():
-    org = Organization.load(DATASET / 'org_structure.csv')
+def test_default_policy_classifies_new_mail_and_resolves_organization_routes(organization):
     profile = replace(load_profile(DEFAULT_PROFILE), routing_rules=())
-    triage = Triage(profile, org)
+    triage = Triage(profile, organization)
     mail = Email('new', datetime(2026, 12, 10), 'Отправитель', 'p07@company.example', '',
                  'p01@company.example', 'FYI: резервный склад', 'Поставки идут по графику.', '')
     assert triage.classify(mail).action == Action.DIGEST
@@ -149,20 +147,19 @@ def test_default_policy_classifies_new_mail_and_resolves_organization_routes():
         decision = triage.classify(incoming)
         assert decision.action == Action.DELEGATE
         assert decision.route == route
-        assert decision.assignee == org.resolve(profile.routes[route])
-        assert Triage(replace(profile, routes={}), org).classify(incoming).action == Action.ASK
+        assert decision.assignee == organization.resolve(profile.routes[route])
+        assert Triage(replace(profile, routes={}), organization).classify(incoming).action == Action.ASK
 
 
-def test_stub_uses_category_and_resolved_role_with_no_shared_words():
-    org = Organization.load(DATASET / 'org_structure.csv')
+def test_stub_uses_category_and_resolved_role_with_no_shared_words(organization):
     original = load_profile(DEFAULT_PROFILE)
     internal = Email('i', datetime(2026, 12, 10), 'Аналитик', 'p07@company.example', 'клиент',
                      'p01@company.example', 'Выгрузка', 'Дашборд обновлён.', 'операции')
     external = replace(internal, id='e', from_email='outside@example.org', subject='Нужен ответ', body='')
     train = (LabeledEmail(internal, Action.DIGEST), LabeledEmail(external, Action.ASK))
-    profile, examples = fit_training(train, original, org)
+    profile, examples = fit_training(train, original, organization)
     assert not profile.routing_rules
-    triage = Triage(profile, org, StubProvider(), examples=examples)
+    triage = Triage(profile, organization, StubProvider(), examples=examples)
     sample = replace(internal, id='u', subject='Филиал', body='Остатки получены.')
     assert triage.classify(sample).action == Action.DIGEST
     assert triage.classify(replace(sample, category='маркетинг')).action == Action.ASK

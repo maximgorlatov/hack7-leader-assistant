@@ -122,11 +122,12 @@ def apply_form(data: dict, form: FormData, *, create: bool) -> dict:
     return data
 
 
-def create_app(settings: Settings | None = None, *, lifespan=None, replay_day: date | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, *, lifespan=None, replay_day: date | None = None,
+               web_token: str | None = None) -> FastAPI:
     settings = (settings or Settings.load()).active()
     replay_day = replay_day or settings.replay_day()
     config = settings.env()
-    token = config.get('WEB_TOKEN') or ''
+    token = web_token or config.get('WEB_TOKEN') or ''
     if not token:
         raise ValueError('Задайте WEB_TOKEN в .env.')
     secure = config.get('WEB_COOKIE_SECURE') == '1'

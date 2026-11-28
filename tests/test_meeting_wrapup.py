@@ -9,7 +9,6 @@ import pytest
 
 from assistant.meeting_services import Segment
 from assistant.meeting_wrapup import SilenceTrigger, Wrapup, announce_wrapup, compose_wrapup, extract_notes
-from assistant.models import DATASET
 from assistant.providers import ProviderError
 from assistant.service import Service
 from assistant.settings import Settings
@@ -93,8 +92,8 @@ def test_announces_once_and_stages_before_playback(monkeypatch):
     assert calls == ['stage', 'synthesize', 'failed_play', 'synthesize', 'play']
 
 
-def test_real_protocol_speaker_attribution_and_normal_approval(tmp_path, monkeypatch):
-    source, = DATASET.parent.joinpath('protocols').rglob('07-14*Summary.txt')
+def test_real_protocol_speaker_attribution_and_normal_approval(customer_dataset, tmp_path, monkeypatch):
+    source, = customer_dataset.parent.joinpath('protocols').rglob('07-14*Summary.txt')
     lines = source.read_text(encoding='utf-8').splitlines()
     # The archive transcript has timestamps but no speaker IDs. Use only the
     # protocol lines that explicitly index the speaker for this fixture.
@@ -131,7 +130,7 @@ def test_real_protocol_speaker_attribution_and_normal_approval(tmp_path, monkeyp
     fake_voice.assert_called_once_with(voice_path)
     fake_voice.return_value.say.assert_called_once_with(wrapup.speech)
 
-    service = Service(Settings(state=tmp_path, profiles=Path('profiles')), 'p01', clock=lambda: NOW)
+    service = Service(Settings(state=tmp_path, profiles=Path('profiles'), dataset=customer_dataset), 'p01', clock=lambda: NOW)
     draft = service.stage_meeting_wrapup('07-14', wrapup, NOW, ('p04@company.example',))
     assert service.stage_meeting_wrapup('07-14', wrapup, NOW, ('p04@company.example',)) == draft
     with service.registry() as registry:
@@ -146,7 +145,7 @@ def test_real_protocol_speaker_attribution_and_normal_approval(tmp_path, monkeyp
         assert {notice.kind for notice in registry.outbox()} == {'assign_owner'}
 
 
-def test_named_assignments_keep_sourced_deadline_and_start_followup_after_approval(tmp_path):
+def test_named_assignments_keep_sourced_deadline_and_start_followup_after_approval(tmp_path, org_dataset):
     segments = [Segment(0, 0, 8, 'Я сверю данные до 16:00.'), Segment(1, 8, 12, 'Сверяем.')]
     notes = {
         'contributions': [dict(speaker=0, text='сверку данных', sources=[1])],
@@ -155,7 +154,7 @@ def test_named_assignments_keep_sourced_deadline_and_start_followup_after_approv
     wrapup = compose_wrapup('Сверка', NOW.date(), segments, speaker_names={0: 'Анна Волкова'},
                             extract=lambda _: notes)
     assert 'Тебе поручаем Сверить данные до 16:00.' in wrapup.speech
-    service = Service(Settings(state=tmp_path, profiles=Path('profiles')), 'p01', clock=lambda: NOW)
+    service = Service(Settings(state=tmp_path, profiles=Path('profiles'), dataset=org_dataset), 'p01', clock=lambda: NOW)
     draft = service.stage_meeting_wrapup('сверка', wrapup, NOW, ('p04@company.example',))
     service.approve_protocol(draft.id, draft.revision)
     with service.database() as db:

@@ -209,8 +209,8 @@ class Voice:
                  speechkit_key: str = '', cache_dir: Path | None = None) -> None:
         self.piper_model = piper_model
         self.piper = None
-        self.voice = voice
-        self.speechkit_key = speechkit_key
+        self.speechkit_key = speechkit_key or os.environ.get('MEETING_TTS_API_KEY', '')
+        self.voice = voice or ('anton' if self.speechkit_key else None)
         self.cache_dir = cache_dir or Path('meeting-output/tts_cache_yandex135')
 
     def say(self, text: str) -> bytes:
@@ -245,7 +245,7 @@ class Voice:
 
     def _speechkit(self, text: str) -> bytes:
         import subprocess
-        helper = '/usr/local/lib/jarvis_call/tts.py'
+        helper = os.environ.get('MEETING_TTS_HELPER') or '/usr/local/lib/jarvis_call/tts.py'
         if self.voice:
             mp3 = self._speechkit_variant(text, helper)
         else:
@@ -293,9 +293,11 @@ else:
     sys.exit(4)
 '''
         argv = ['python3', '-c', script, helper, self.voice]
-        if not os.access('/home/dev/jarvis-bridge/secrets.env', os.R_OK):
-            argv = ['sudo', '-n', '-u', 'dev', *argv]
-        return subprocess.run(argv, input=text.encode(), capture_output=True, timeout=30, check=True).stdout
+        result = subprocess.run(argv, input=text.encode(), capture_output=True, timeout=30)
+        if result.returncode == 0:
+            return result.stdout
+        return subprocess.run(['sudo', '-n', '-u', 'dev', *argv], input=text.encode(),
+                              capture_output=True, timeout=30, check=True).stdout
 
     @property
     def name(self) -> str:

@@ -8,7 +8,7 @@ from email.utils import getaddresses
 from enum import StrEnum
 from pathlib import Path
 
-DATASET = Path('/home/dev/Claude/Хакатон/materials_2611/dataset')
+DATASET = Path('dataset')
 DEFAULT_PROFILE = Path('profiles/ivan_petrov.yaml')
 
 

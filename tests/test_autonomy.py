@@ -18,8 +18,8 @@ REPLY = MailDecision(DecisionKey('reply', 'status-v1'), 'Запрос получ
 
 
 @pytest.fixture
-def service(tmp_path):
-    return Service(Settings(state=tmp_path, profiles=Path('profiles'), demo=True), 'p01', clock=lambda: NOW)
+def service(tmp_path, org_dataset):
+    return Service(Settings(dataset=org_dataset, state=tmp_path, profiles=Path('profiles'), demo=True), 'p01', clock=lambda: NOW)
 
 
 def email(number=0, **changes):

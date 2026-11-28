@@ -17,7 +17,6 @@ from assistant.meeting import Turn
 from assistant.meeting_assignments import MeetingAssignments
 from assistant.meeting_promises import CLOSING_REPLY
 from assistant.meeting_services import SAMPLE_RATE, Segment
-from assistant.models import DATASET
 from assistant.service import Service
 from assistant.settings import Settings
 from assistant.topics import Event, Workspace
@@ -60,10 +59,10 @@ def test_host_wav_and_turn_measurements(tmp_path):
     assert len(turn.pending) == len(turn.requests) == 2
 
 
-def test_rehearsal_routes_real_update_shapes_and_scopes_cleanup(tmp_path, monkeypatch):
+def test_rehearsal_routes_real_update_shapes_and_scopes_cleanup(tmp_path, monkeypatch, customer_dataset):
     env = tmp_path / 'test.env'
     env.write_text('TELEGRAM_BOT_TOKEN=12345:fixture\nTELEGRAM_CHATS={"101":"p01"}\n', encoding='utf-8')
-    settings = Settings(env_file=env, profiles=Path('profiles'), dataset=DATASET,
+    settings = Settings(env_file=env, profiles=Path('profiles'), dataset=customer_dataset,
                         state=tmp_path / 'demo', meeting_output=tmp_path / 'recordings',
                         topic_owner=OWNER, demo=True, managed_mail=True, mail_matrix=True)
     monkeypatch.setattr('assistant.service._now', lambda: NOW)

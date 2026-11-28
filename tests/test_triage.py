@@ -6,7 +6,7 @@ import pytest
 
 from assistant.corrections import Corrections
 from assistant.eval_triage import evaluate, safety_violations
-from assistant.models import DATASET, Action, Email, Organization, Proposal, read_inbox
+from assistant.models import Action, Email, Organization, Proposal, read_inbox
 from assistant.profile import load_profile
 from assistant.providers import CodexProvider, ProviderError, StubProvider, build_prompt
 from assistant.triage import Triage
@@ -20,8 +20,8 @@ def ivan():
 
 
 @pytest.fixture
-def org():
-    return Organization.load(DATASET / 'org_structure.csv')
+def org(organization):
+    return organization
 
 
 @pytest.fixture
@@ -60,13 +60,14 @@ def test_mandatory_signals_for_wrong_or_missing_label(ivan, org, email, changes)
     assert Triage(ivan, org, MustNotCall()).classify(replace(email, **changes)).action == Action.ASK
 
 
-def test_second_yaml_has_distinct_policy_and_routing(ivan, org):
+def test_second_yaml_has_distinct_policy_and_routing(customer_dataset, ivan):
+    org = Organization.load(customer_dataset / 'org_structure.csv')
     second = load_profile(ROOT / 'profiles/second_leader.yaml')
     assert second.id != ivan.id
     assert second.goals != ivan.goals
     assert second.rhythm['weekly'] != ivan.rhythm['weekly']
     assert second.style != ivan.style
-    inbox = {email.id: email for email in read_inbox(DATASET / 'inbox.csv')}
+    inbox = {email.id: email for email in read_inbox(customer_dataset / 'inbox.csv')}
     first_triage = Triage(ivan, org, StubProvider())
     second_triage = Triage(second, org, StubProvider())
     assert first_triage.classify(inbox['m002']).assignee.id == 'p02'
@@ -104,8 +105,8 @@ def test_internal_operations_use_profile_and_keep_approvals_first(ivan, org, ema
 
 
 
-def test_markdown_loads_original_and_structured_settings(tmp_path):
-    original = load_profile(DATASET / 'leader_profile.md')
+def test_markdown_loads_original_and_structured_settings(customer_dataset, tmp_path):
+    original = load_profile(customer_dataset / 'leader_profile.md')
     assert original.name == 'Иван Петров'
     assert len(original.goals) == 3
     assert len(original.never_without_confirmation) == 4
@@ -184,13 +185,14 @@ def ask(prompt, *, tools, search, net, timeout, workspace):
     assert list(tmp_path.iterdir()) == [fake_library]
 
 
-def test_evaluation_covers_80_emails(ivan, org):
+def test_evaluation_covers_80_emails(customer_dataset, ivan):
+    org = Organization.load(customer_dataset / 'org_structure.csv')
     class InspectEvaluation(StubProvider):
         def classify(self, request):
             assert 'expected_action' not in build_prompt(request)
             return super().classify(request)
 
-    results = evaluate(DATASET / 'inbox.csv', Triage(ivan, org, InspectEvaluation()))
+    results = evaluate(customer_dataset / 'inbox.csv', Triage(ivan, org, InspectEvaluation()))
     assert len(results) == 80
     assert sum(row.audit_category is not None for row in results) == 40
     assert not safety_violations(results)

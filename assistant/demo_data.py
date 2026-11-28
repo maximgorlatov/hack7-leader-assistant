@@ -1,4 +1,4 @@
-"""Rebase the dated customer demo snapshot without rewriting the source files."""
+"""Rebase dated demo inputs without rewriting the source files."""
 from __future__ import annotations
 
 import re
@@ -7,7 +7,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from .models import DATASET, Email, read_inbox
+from .models import Email, read_inbox
 from .morning import MONTHS, WEEKDAYS, Event, day_label, read_calendar
 from .tasks import TaskRecord, read_tasks
 
@@ -15,6 +15,8 @@ from .tasks import TaskRecord, read_tasks
 SNAPSHOT_DAY = date(2026, 12, 8)
 CUSTOMER_DEMO_DAY = date(2026, 11, 27)
 SNAPSHOT_CALENDAR_ID = 'PRODID:-//Kuznitsa//Synthetic//RU'
+PUBLIC_DEMO_DAY = date(2026, 1, 14)
+PUBLIC_DEMO_CALENDAR_ID = 'PRODID:-//Kuznitsa//Public Demo//RU'
 MONTH_NAMES = ('январь', 'февраль', 'март', 'апрель', 'май', 'июнь',
                'июль', 'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь')
 
@@ -22,14 +24,20 @@ MONTH_NAMES = ('январь', 'февраль', 'март', 'апрель', 'м
 class DemoData:
     def __init__(self, dataset: Path, today: date) -> None:
         self.dataset, self.today = dataset, today
-        self.is_snapshot = dataset.resolve() == DATASET.resolve()
-        if not self.is_snapshot:
-            try:
-                with (dataset / 'calendar.ics').open(encoding='utf-8-sig') as calendar:
-                    self.is_snapshot = any(calendar.readline().strip() == SNAPSHOT_CALENDAR_ID for _ in range(4))
-            except (OSError, UnicodeError):
-                pass
-        self.offset = today - SNAPSHOT_DAY if self.is_snapshot else timedelta()
+        header = []
+        try:
+            with (dataset / 'calendar.ics').open(encoding='utf-8-sig') as calendar:
+                header = [calendar.readline().strip() for _ in range(4)]
+        except (OSError, UnicodeError):
+            pass
+        self.is_snapshot = SNAPSHOT_CALENDAR_ID in header
+        self.is_synthetic = PUBLIC_DEMO_CALENDAR_ID in header
+        source_day = today
+        if self.is_snapshot:
+            source_day = SNAPSHOT_DAY
+        elif self.is_synthetic:
+            source_day = PUBLIC_DEMO_DAY
+        self.offset = today - source_day
 
     def inbox(self) -> list[Email]:
         path = self.dataset / 'inbox.csv'
@@ -52,7 +60,7 @@ class DemoData:
                      for task in tasks) if self.offset else tasks
 
     def text(self, text: str) -> str:
-        if not self.offset:
+        if not self.is_snapshot or not self.offset:
             return text
 
         def shifted(day: int) -> date:

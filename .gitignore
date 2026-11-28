@@ -1,7 +1,10 @@
 __pycache__/
 *.pyc
 .env
+topics_group.json
 *.db
+*.sqlite
+*.sqlite3
 .pytest_cache/
 .venv/
 .runtime/

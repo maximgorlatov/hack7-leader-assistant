@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
-"""Ставит/удаляет события прямо в Google Календаре Максима (без писем-приглашений).
+"""Ставит и удаляет события в Google Календаре без писем-приглашений.
 
-Запуск от jarvis (там токен календаря): sudo -n -u jarvis python3 -I gcal_put.py put|delete|check
-stdin: JSON [{"id": "<hex>", "title": "...", "start": iso, "end": iso}] для put, ["<id>", ...] для delete.
+Запускайте под пользователем, которому доступен файл токена календаря.
+На вход подайте JSON: [{"id": "<hex>", "title": "...", "start": iso, "end": iso}]
+для put, ["<id>", ...] для delete.
 """
+import argparse
 import json
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
-TOKEN = '/home/jarvis/.google-workspace-mcp/token_calendar.json'
 API = 'https://www.googleapis.com/calendar/v3/calendars/primary/events'
 
 
-def token() -> str:
-    with open(TOKEN, encoding='utf-8') as f:
+def token(path: Path) -> str:
+    with path.open(encoding='utf-8') as f:
         t = json.load(f)
     data = urllib.parse.urlencode({'client_id': t['client_id'], 'client_secret': t['client_secret'],
                                    'refresh_token': t.get('refresh_token') or '',
@@ -34,8 +36,12 @@ def call(tok: str, method: str, url: str, body: dict | None = None) -> dict:
 
 
 def main() -> int:
-    mode = sys.argv[1]
-    tok = token()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('mode', choices=('put', 'delete', 'check'))
+    parser.add_argument('--token-file', type=Path, default=Path.home() / '.google-workspace-mcp/token_calendar.json')
+    args = parser.parse_args()
+    mode = args.mode
+    tok = token(args.token_file)
     if mode == 'check':
         print(json.dumps(call(tok, 'GET', API + '?maxResults=1').get('summary')))
         return 0

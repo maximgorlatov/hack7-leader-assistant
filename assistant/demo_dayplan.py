@@ -123,7 +123,10 @@ def _gcal(mode: str, payload) -> list:
     import subprocess
     if os.environ.get('PYTEST_CURRENT_TEST'):
         return []  # тесты не трогают настоящий календарь руководителя
-    run = subprocess.run(['sudo', '-n', '-u', 'jarvis', 'python3', '-I', str(GCAL_TOOL), mode],
+    command = ['sudo', '-n', '-H', '-u', 'jarvis', 'python3', '-I', str(GCAL_TOOL), mode]
+    if path := os.environ.get('ASSISTANT_GCAL_TOKEN_FILE'):
+        command.extend(('--token-file', str(Path(path).expanduser().resolve())))
+    run = subprocess.run(command,
                          input=json.dumps(payload), capture_output=True, text=True, timeout=90, cwd='/tmp')
     if run.returncode:
         raise ValueError((run.stderr.strip().splitlines() or ['нет ответа'])[-1])

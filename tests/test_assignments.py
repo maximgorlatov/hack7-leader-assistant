@@ -4,10 +4,10 @@ from datetime import date
 import pytest
 
 from assistant.embeddings import EmbeddingError, HashEmbeddings
-from assistant.models import DATASET, DEFAULT_PROFILE
+from assistant.models import DEFAULT_PROFILE
 from assistant.morning import build_plan, render_telegram_html
 from assistant.profile import load_profile
-from assistant.protocols import PROTOCOLS, parse_protocol, read_protocols
+from assistant.protocols import parse_protocol, read_protocols
 from assistant.registry import Registry
 
 DAY = date(2026, 12, 8)
@@ -73,7 +73,7 @@ def test_semantic_recurrence_dedup_and_profile_isolation(tmp_path):
         assert first_task.deadline[0] == date(2026, 12, 15)
         assert other.owner == 'Иван' and other.meeting_count == 1
         assert registry.assignments(date(2026, 12, 1))[0].meeting_count == 1
-        plan = build_plan(DAY, profile, DATASET / 'calendar.ics', DATASET / 'tasks.csv', [],
+        plan = build_plan(DAY, profile, None, None, [],
                           assignments=registry.assignments(DAY))
         assert plan.recurring == (first_task,)
         assert '🔁 Повторно всплывают' in render_telegram_html(plan)[0]
@@ -133,8 +133,8 @@ def test_approval_rolls_back_if_embedding_fails():
             registry.approve(replace(first, title='изменён'))
 
 
-def test_real_protocols_expose_crm_link_for_review():
-    protocols = read_protocols(PROTOCOLS, year=2026)
+def test_real_protocols_expose_crm_link_for_review(customer_dataset):
+    protocols = read_protocols(customer_dataset.parent / 'protocols', year=2026)
     assert len(protocols) == 5
     with Registry(':memory:', load_profile(DEFAULT_PROFILE), HashEmbeddings()) as registry:
         for item in protocols:

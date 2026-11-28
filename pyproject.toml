@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=7"]
+test = ["pytest>=7", "Pillow>=10,<14", "playwright>=1.51,<2"]
 
 [tool.setuptools]
 packages = ["assistant"]

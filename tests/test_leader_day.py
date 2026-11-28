@@ -21,7 +21,7 @@ from assistant import agent, bot as telegram, meeting_protocol
 from assistant.delivery import MailTransport
 from assistant.meeting_promises import answer_meeting_request
 from assistant.meeting_services import Segment
-from assistant.models import DATASET, Email
+from assistant.models import Email
 from assistant.morning import telegram_visible_text
 from assistant.protocols import parse_protocol
 from assistant.providers import ProviderError
@@ -32,7 +32,7 @@ from test_integrations import run_async
 
 DAY = datetime(2026, 12, 8, 8, 30, tzinfo=ZoneInfo('Europe/Moscow'))
 OWNER = 100000001
-GROUP = -1005648705315
+GROUP = -1000000000002
 RECIPIENTS = ('p04@company.example', 'p07@company.example')
 GROUP_CHAT = {'id': GROUP, 'type': 'supergroup', 'is_forum': True, 'title': 'ИИ-помощник'}
 ME = {'id': 12345, 'is_bot': True, 'first_name': 'Помощник', 'username': 'demo_leader_bot'}
@@ -132,10 +132,10 @@ class FakeTelegram:
 
 
 @pytest.fixture
-def config(tmp_path):
+def config(tmp_path, org_dataset):
     dataset = tmp_path / 'dataset'
     dataset.mkdir()
-    shutil.copyfile(DATASET / 'org_structure.csv', dataset / 'org_structure.csv')
+    shutil.copyfile(org_dataset / 'org_structure.csv', dataset / 'org_structure.csv')
     env = tmp_path / 'bot-test.env'
     env.write_text('MODEL_PROVIDER=rules\nTELEGRAM_BOT_TOKEN=12345:fake\n'
                    f'TELEGRAM_CHATS={{"{OWNER}":"p01","456":"elena_savelieva"}}\n', encoding='utf-8')

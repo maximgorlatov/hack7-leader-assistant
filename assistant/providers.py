@@ -22,8 +22,8 @@ from .model_usage import model_call
 from .models import Action, Email, Person, Proposal, category_key, normalize
 from .profile import Profile
 
-CODEX_LIB = Path('/home/max/bin/codex_lib.py')
-CLAUDE_BIN = Path('/home/max/.local/bin/claude')
+CODEX_LIB = Path('codex_lib.py')
+CLAUDE_BIN = 'claude'
 CLAUDE_MODEL = 'claude-sonnet-5'
 TRIAGE_SCHEMA = {
     'type': 'object',

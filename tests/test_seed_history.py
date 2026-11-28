@@ -18,7 +18,7 @@ from assistant.settings import Settings
 from assistant.topics import Workspace
 from seed_history import PreviewBot, copy_preview, seed
 
-CHAT = -1005648705315
+CHAT = -1000000000001
 TODAY = date(2026, 12, 8)
 LEADER = {'id': 123, 'first_name': 'Иван', 'is_bot': False}
 BOT = {'id': 999, 'first_name': 'Помощник', 'username': 'fixture_bot', 'is_bot': True}
@@ -91,7 +91,7 @@ def run_async(coroutine):
 
 
 @pytest.fixture
-def configured(tmp_path, monkeypatch):
+def configured(customer_dataset, tmp_path, monkeypatch):
     monkeypatch.setattr('assistant.service._now', lambda: datetime(2026, 12, 8, 9, tzinfo=UTC))
     state = tmp_path / 'demo'
     state.mkdir()
@@ -99,8 +99,8 @@ def configured(tmp_path, monkeypatch):
     env = tmp_path / '.env'
     env.write_text('TELEGRAM_BOT_TOKEN=12345:fixture\nTELEGRAM_CHATS={"123":"p01"}\n', encoding='utf-8')
     topics = tmp_path / 'topics_group.json'
-    topics.write_bytes(Path('topics_group.json').read_bytes())
-    settings = Settings(env_file=env, state=state, topics=topics, topic_owner=123, demo=True, managed_mail=True)
+    topics.write_bytes(Path('topics_group.example.json').read_bytes())
+    settings = Settings(env_file=env, state=state, dataset=customer_dataset, topics=topics, topic_owner=123, demo=True, managed_mail=True)
     workspace = Workspace.load(topics)
     workspace.plan_path.parent.mkdir()
     snapshot = Workspace(CHAT, workspace.threads, PLAN, 'Старый план', True).snapshot()

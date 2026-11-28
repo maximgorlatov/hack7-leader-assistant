@@ -13,7 +13,6 @@ from telegram.request import HTTPXRequest
 from assistant import bot as telegram
 from assistant.delivery import SEED_MAIL
 from assistant.meeting_assignment_telegram import TelegramMeetingAssignments
-from assistant.models import DATASET
 from assistant.service import Service
 from test_integrations import run_async
 from test_leader_day import FakeTelegram, config
@@ -66,8 +65,8 @@ def smtp(monkeypatch):
     return sent
 
 
-def test_seed_and_threaded_reply_from_the_demo_board(config, tmp_path, monkeypatch, smtp):
-    settings = replace(config, dataset=DATASET, demo=True, mail_matrix=True)
+def test_seed_and_threaded_reply_from_the_demo_board(customer_dataset, config, tmp_path, monkeypatch, smtp):
+    settings = replace(config, dataset=customer_dataset, demo=True, mail_matrix=True)
     enable_delivery(settings, fallback='')
     monkeypatch.chdir(tmp_path)
     Path('profiles').symlink_to(settings.profiles, target_is_directory=True)

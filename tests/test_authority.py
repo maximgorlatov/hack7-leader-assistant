@@ -4,7 +4,7 @@ from datetime import datetime
 
 import pytest
 
-from assistant.models import DATASET, DEFAULT_PROFILE, Action, Email, Organization
+from assistant.models import DEFAULT_PROFILE, Action, Email
 from assistant.profile import Rule, load_profile
 from assistant.triage import MONEY, Triage
 
@@ -12,11 +12,6 @@ from assistant.triage import MONEY, Triage
 @pytest.fixture
 def profiles():
     return (load_profile(DEFAULT_PROFILE), load_profile('profiles/second_leader.yaml'))
-
-
-@pytest.fixture
-def organization():
-    return Organization.load(DATASET / 'org_structure.csv')
 
 
 @pytest.fixture

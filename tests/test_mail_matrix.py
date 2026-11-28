@@ -12,14 +12,14 @@ from assistant.autonomy import Feedback
 from assistant.eval_matrix import evaluate
 from assistant.mail_flow import MailFlow, QUESTIONS
 from assistant.mail_matrix import Quadrant
-from assistant.models import DATASET, Action, read_inbox
+from assistant.models import Action, read_inbox
 from assistant.service import Service, _decision
 from test_integrations import run_async
 from test_leader_day import GROUP, FakeTelegram, config
 
 
-def test_customer_snapshot_matches_expected_actions_and_holds_sensitive_mail():
-    result = evaluate(DATASET, Path('profiles'), 'p01')
+def test_customer_snapshot_matches_expected_actions_and_holds_sensitive_mail(customer_dataset):
+    result = evaluate(customer_dataset, Path('profiles'), 'p01')
     assert result['total'] == result['matching_actions'] == 80
     assert not result['unsafe_expected_ask']
     assert sum(result['board'].values()) == result['total']
@@ -29,8 +29,8 @@ def test_customer_snapshot_matches_expected_actions_and_holds_sensitive_mail():
     assert result['action_comparison'][Action.ASK] == {Action.ASK: 40}
 
 
-def test_queue_starts_with_quadrant_one_then_two_and_questions(config):
-    service = Service(replace(config, dataset=DATASET, demo=True, mail_matrix=True), 'p01')
+def test_queue_starts_with_quadrant_one_then_two_and_questions(customer_dataset, config):
+    service = Service(replace(config, dataset=customer_dataset, demo=True, mail_matrix=True), 'p01')
     assert service.reset_demo_mail() == 80
     flow = MailFlow(service, GROUP, 3)
     sequence = []
@@ -47,9 +47,9 @@ def test_queue_starts_with_quadrant_one_then_two_and_questions(config):
     assert set(sequence) == {Quadrant.STRATEGIC, Quadrant.CRITICAL, QUESTIONS}
 
 
-def test_questions_learn_from_a_dataset_letter_and_cannot_override_approval(config):
-    inbox = {mail.id: mail for mail in read_inbox(DATASET / 'inbox.csv')}
-    service = Service(replace(config, dataset=DATASET, demo=True, mail_matrix=True), 'p01',
+def test_questions_learn_from_a_dataset_letter_and_cannot_override_approval(customer_dataset, config):
+    inbox = {mail.id: mail for mail in read_inbox(customer_dataset / 'inbox.csv')}
+    service = Service(replace(config, dataset=customer_dataset, demo=True, mail_matrix=True), 'p01',
                       clock=lambda: inbox['m080'].received.replace(tzinfo=UTC))
     service.ingest(emails=[inbox['m002'], inbox['m005']])
     flow = MailFlow(service, GROUP, 3)
@@ -84,10 +84,10 @@ def test_questions_learn_from_a_dataset_letter_and_cannot_override_approval(conf
         assert db.execute('SELECT count(*) FROM artifacts').fetchone()[0] == 1
 
 
-def test_autopilot_keeps_the_ten_confirmation_threshold_in_matrix(config):
-    inbox = read_inbox(DATASET / 'inbox.csv')
+def test_autopilot_keeps_the_ten_confirmation_threshold_in_matrix(customer_dataset, config):
+    inbox = read_inbox(customer_dataset / 'inbox.csv')
     calendar = next(mail for mail in inbox if mail.id == 'm046')
-    service = Service(replace(config, dataset=DATASET, demo=True, mail_matrix=True), 'p01',
+    service = Service(replace(config, dataset=customer_dataset, demo=True, mail_matrix=True), 'p01',
                       clock=lambda: inbox[-1].received.replace(tzinfo=UTC))
     service.profile = replace(service.profile, mail_priorities=('планерке',))
     with service.database() as db, db:
@@ -106,8 +106,8 @@ def test_autopilot_keeps_the_ten_confirmation_threshold_in_matrix(config):
     assert len([line for line in MailFlow(service, GROUP, 3).summary().lines if line.review]) == 1
 
 
-def test_telegram_board_and_queue_are_reused_across_demo_resets(config, monkeypatch):
-    settings = replace(config, dataset=DATASET, demo=True, mail_matrix=True)
+def test_telegram_board_and_queue_are_reused_across_demo_resets(customer_dataset, config, monkeypatch):
+    settings = replace(config, dataset=customer_dataset, demo=True, mail_matrix=True)
     fake = FakeTelegram()
 
     async def request(_, *args, **kwargs):

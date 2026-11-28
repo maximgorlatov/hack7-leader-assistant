@@ -11,19 +11,19 @@ import pytest
 from telegram.request import HTTPXRequest
 
 from assistant import bot, meeting
-from assistant.delivery import MailTransport
+from assistant.delivery import MailTransport, queue_mail
 from assistant.meeting_promises import confirms_meeting_close
 from assistant.meeting_protocol import Meeting
 from assistant.meeting_services import Segment
-from assistant.models import DATASET
 from assistant.service import Service
+from assistant.settings import DEMO_DATASET
 from assistant.topics import Event, Workspace
 from test_integrations import run_async
 from test_leader_day import FakeTelegram, config
 
 
 def test_recording_closes_after_short_answer_and_protocol_overtakes_mail(config, monkeypatch):
-    settings = replace(config, dataset=DATASET, demo=True, mail_matrix=True)
+    settings = replace(config, dataset=DEMO_DATASET, demo=True, mail_matrix=True)
     service = Service(settings, 'p01')
     service.reset_demo_mail()
     workspace = Workspace.load(settings.topics)
@@ -146,9 +146,10 @@ def test_recording_closes_after_short_answer_and_protocol_overtakes_mail(config,
 
 
 def test_protocol_stages_while_smtp_waits_for_mail_delivery(config, monkeypatch):
-    settings = replace(config, dataset=DATASET, demo=True, mail_matrix=True)
-    service = Service(settings, 'p01')
-    service.reset_demo_mail()
+    service = Service(config, 'p01')
+    with service.database() as db, db:
+        queue_mail(db, 'mail-in-flight', 'mail_reply', ('p04@company.example',),
+                   'Сверка', 'Проверим данные.', service.clock())
     started, release = ThreadEvent(), ThreadEvent()
 
     def send_message(*_args, **_kwargs):

@@ -43,24 +43,29 @@ PROTOCOL = """Разбор прогноза <SMB>
 RECIPIENTS = ('p04@company.example', 'p07@company.example')
 
 
-def run_async(coroutine):
+def wakeable_loop():
     # Periodic wakeups let offline tests run where the sandbox blocks the loop's socketpair.
-    with asyncio.Runner() as runner:
-        loop = runner.get_loop()
+    loop = asyncio.new_event_loop()
 
-        def wake() -> None:
-            loop.call_later(.01, wake)
+    def wake() -> None:
+        loop.call_later(.01, wake)
 
-        wake()
+    wake()
+    return loop
+
+
+def run_async(coroutine):
+    with asyncio.Runner(loop_factory=wakeable_loop) as runner:
         return runner.run(coroutine)
 
 
 @pytest.fixture
-def settings(tmp_path):
+def settings(tmp_path, org_dataset):
     env = tmp_path / '.env'
     env.write_text('WEB_TOKEN=demo-secret\nMODEL_PROVIDER=rules\nTELEGRAM_BOT_TOKEN=12345:fake\n'
                    'TELEGRAM_CHATS={"123":"p01","456":"elena_savelieva"}\n', encoding='utf-8')
-    return Settings(env_file=env, profiles=Path('profiles').absolute(), state=tmp_path / 'state')
+    return Settings(env_file=env, profiles=Path('profiles').absolute(), state=tmp_path / 'state',
+                    dataset=org_dataset)
 
 
 def outlook(service):
@@ -176,8 +181,8 @@ def test_mail_decisions_and_learning(settings):
     assert any(email.id == '6' and 'Уточнить вид заявки' in decision.reason for email, decision in plan.approvals)
     assert all(email.id not in ('1', '2', '3', '4', '5') for email, _ in plan.approvals)
     metrics = service.metrics()
-    assert metrics['mail_total'] == 22 and metrics['mail_pending'] == 10
-    assert metrics['mail_decided'] == 4 and metrics['mail_autonomous'] == 8
+    assert metrics['mail_total'] == 6 and metrics['mail_pending'] == 1
+    assert metrics['mail_decided'] == 4 and metrics['mail_autonomous'] == 1
     assert metrics['corrections'] == 2
     assert set(outlook(service)) >= {'mail_decision', 'mail_delegated'}
 
@@ -201,7 +206,14 @@ def test_original_expense_journal_and_mail_written_together(settings, monkeypatc
     assert 'expense_approved' in outlook(service)
 
 
-def test_scheduler_uses_chat_timezone_and_sends_only_once(settings):
+def test_scheduler_uses_chat_timezone_and_sends_only_once(settings, tmp_path):
+    tasks = (
+        f't{i},Проверить таблицу поставок и уточнить срок доставки партии {i},'
+        'Иван Петров,2026-12-07,в работе,План\n'
+        for i in range(1, 9)
+    )
+    (tmp_path / 'tasks.csv').write_text('id,task,owner,due,status,source\n' + ''.join(tasks), encoding='utf-8')
+    settings = replace(settings, dataset=tmp_path)
     bot = AsyncMock()
     before = MORNING.astimezone(UTC) - timedelta(seconds=1)
     at = MORNING.astimezone(UTC)
@@ -443,21 +455,21 @@ def test_http_adapters_with_offline_transports(settings):
         assert service.metrics()['mail_autonomous'] == 1
 
 
-def test_demo_replays_customer_data_without_network(settings, capsys):
-    demo = replace(settings, demo=True)
+def test_demo_replays_customer_data_without_network(customer_dataset, settings, capsys):
+    demo = replace(settings, dataset=customer_dataset, demo=True)
     run_day(demo, pause=.005)
     output = capsys.readouterr().out
     assert '50% (40/80)' in output and 'план работ' in output and '1/2' in output
     assert Service(demo, 'p01').metrics()['protocols'] == 2
 
 
-def test_customer_week_matches_web_dashboard(settings, monkeypatch):
+def test_customer_week_matches_web_dashboard(customer_dataset, settings, monkeypatch):
     def unexpected_calendar_delivery(*args, **kwargs):
         pytest.fail('Срез заказчика должен создавать только локальные события календаря')
 
     monkeypatch.setattr('assistant.demo_dayplan.send_invites', unexpected_calendar_delivery)
     monkeypatch.setattr('assistant.demo.sleep', lambda _: None)
-    demo = replace(settings, demo=True, managed_mail=True, confirm_expenses=True, mail_matrix=True)
+    demo = replace(settings, dataset=customer_dataset, demo=True, managed_mail=True, confirm_expenses=True, mail_matrix=True)
     metrics = run_day(new_run(demo), replay_day=CUSTOMER_DEMO_DAY)
     # Настройки живого почтового дубля не должны менять фиксированный стенд.
     with demo.env_file.open('a', encoding='utf-8') as env:

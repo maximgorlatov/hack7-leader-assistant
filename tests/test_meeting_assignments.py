@@ -19,7 +19,7 @@ from assistant.meeting_assignment_telegram import TelegramMeetingAssignments, dr
 from assistant.meeting_assignments import MeetingAssignments
 from assistant.meeting_protocol import Meeting, finalize
 from assistant.meeting_services import Segment
-from assistant.models import DATASET, Organization, Person
+from assistant.models import Organization, Person
 from assistant.service import Service
 from assistant.settings import Settings
 from assistant.topics import Event, Workspace
@@ -28,7 +28,7 @@ ZONE = ZoneInfo('Europe/Moscow')
 NOW = datetime(2026, 11, 27, 15, tzinfo=ZONE)
 OWNER, GROUP, DIMA, OTHER_MEMBER = 101, -100123, 102, 104
 DAY = date(2026, 11, 30)
-ORG = Organization.load(DATASET / 'org_structure.csv')
+ORG_DATASET = Path(__file__).resolve().parent / 'fixtures'
 SPEECH = (
     'Дмитрию — проработать, какая локальная и какая российская модель нам подходит, он в моделях разбирается. '
     'Сергею — обзвонить партнёров, узнать как у них устроено. Павлу — расписать требования безопасности. '
@@ -50,8 +50,8 @@ SPEECH = (
      'p05 — узнать опыт партнёров; Павлу Егорову — сформулировать требования к следующей встрече.',
      time(11, 15), 'подготовить сравнение'),
 ])
-def test_speech_variants(utterance, at, first_task):
-    request = parse(utterance, ORG, 'p01', NOW)
+def test_speech_variants(utterance, at, first_task, organization):
+    request = parse(utterance, organization, 'p01', NOW)
     assert (request.day, request.at) == (DAY, at)
     assert [task.person.id for task in request.tasks] == ['p03', 'p05', 'p12']
     assert request.tasks[0].text == first_task
@@ -61,24 +61,24 @@ def test_speech_variants(utterance, at, first_task):
         assert request.tasks[0].due == datetime(2026, 11, 29, 17, tzinfo=ZONE)
 
 
-def test_clarifies_one_field_and_preserves_other_tasks():
+def test_clarifies_one_field_and_preserves_other_tasks(organization):
     utterance = 'Диме — проверить модели. Насте — позвонить партнёрам. Встречаемся в понедельник вечером.'
     with pytest.raises(Clarify, match='Насте') as name:
-        parse(utterance, ORG, 'p01', NOW)
+        parse(utterance, organization, 'p01', NOW)
     corrected = name.value.apply(utterance, 'Сергей Морозов')
     with pytest.raises(Clarify, match='следующей встречи') as slot:
-        parse(corrected, ORG, 'p01', NOW)
-    plan = parse(slot.value.apply(corrected, '18:30'), ORG, 'p01', NOW)
+        parse(corrected, organization, 'p01', NOW)
+    plan = parse(slot.value.apply(corrected, '18:30'), organization, 'p01', NOW)
     assert [task.person.id for task in plan.tasks] == ['p03', 'p05']
     assert (plan.day, plan.at) == (DAY, time(18, 30))
 
-    org = Organization((*ORG.people, Person('p98', 'Дмитрий Белых', 'Тест', 'коллега', 'p09')))
+    org = Organization((*organization.people, Person('p98', 'Дмитрий Белых', 'Тест', 'коллега', 'p09')))
     with pytest.raises(Clarify, match='Дмитрий Козлов или Дмитрий Белых'):
         parse(SPEECH, org, 'p01', NOW)
     with pytest.raises(Clarify, match='Олегу'):
-        parse('Поручи Дмитрию сравнить модели и Олегу узнать детали. Встречаемся пн в 11.', ORG, 'p01', NOW)
+        parse('Поручи Дмитрию сравнить модели и Олегу узнать детали. Встречаемся пн в 11.', organization, 'p01', NOW)
     with pytest.raises(Clarify, match='поручения'):
-        parse('Павлу — описать требования к вечеру. Встречаемся пн в 11.', ORG, 'p01', NOW)
+        parse('Павлу — описать требования к вечеру. Встречаемся пн в 11.', organization, 'p01', NOW)
 
 
 class FakeBot:
@@ -133,7 +133,7 @@ def fixture_settings(tmp_path):
     config = tmp_path / 'test.env'
     config.write_text(f'TELEGRAM_CHATS={{"{OWNER}":"p01"}}\nMODEL_PROVIDER=rules\n')
     return Settings(env_file=config, state=tmp_path / 'state', profiles=Path('profiles'),
-                    topic_owner=OWNER, meeting_output=tmp_path / 'meetings', managed_mail=True)
+                    dataset=ORG_DATASET, topic_owner=OWNER, meeting_output=tmp_path / 'meetings', managed_mail=True)
 
 
 def stage_outbox(service):

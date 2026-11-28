@@ -4,7 +4,7 @@ from datetime import date
 from pathlib import Path
 from xml.etree.ElementTree import fromstring
 
-from assistant.models import DATASET, Organization, read_inbox
+from assistant.models import Organization, read_inbox
 from assistant.morning import MorningPlan, build_plan, render_telegram_html
 from assistant.profile import load_profile
 from assistant.providers import StubProvider
@@ -13,18 +13,18 @@ from assistant.triage import Triage
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_morning_respects_cutoff_and_resolved_decisions():
+def test_morning_respects_cutoff_and_resolved_decisions(customer_dataset):
     profile = load_profile(ROOT / 'profiles/ivan_petrov.yaml')
-    organization = Organization.load(DATASET / 'org_structure.csv')
+    organization = Organization.load(customer_dataset / 'org_structure.csv')
     triage = Triage(profile, organization, StubProvider())
-    triaged = [(email, triage.classify(email)) for email in read_inbox(DATASET / 'inbox.csv')]
+    triaged = [(email, triage.classify(email)) for email in read_inbox(customer_dataset / 'inbox.csv')]
 
-    first = build_plan(date(2026, 12, 7), profile, DATASET / 'calendar.ics', DATASET / 'tasks.csv', triaged)
+    first = build_plan(date(2026, 12, 7), profile, customer_dataset / 'calendar.ics', customer_dataset / 'tasks.csv', triaged)
     assert not first.approvals  # Самое раннее письмо пришло позже плана на 08:30.
     assert any(event.title == 'Стратегия направления' for event in first.protected)
     assert len(first.overdue) == 2
 
-    later = build_plan(date(2026, 12, 8), profile, DATASET / 'calendar.ics', DATASET / 'tasks.csv', triaged,
+    later = build_plan(date(2026, 12, 8), profile, customer_dataset / 'calendar.ics', customer_dataset / 'tasks.csv', triaged,
                        resolved={'m001'})
     assert 'm001' not in {email.id for email, _ in later.approvals}
     assert 'm005' in {email.id for email, _ in later.approvals}

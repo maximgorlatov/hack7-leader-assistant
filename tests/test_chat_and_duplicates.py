@@ -24,10 +24,10 @@ NOW = datetime(2026, 12, 8, 5, 30, tzinfo=UTC)
 
 
 @pytest.fixture
-def config(tmp_path):
+def config(tmp_path, org_dataset):
     env = tmp_path / '.env'
     env.write_text('TELEGRAM_CHATS=\'{"123":"p01","456":"elena_savelieva"}\'\nMODEL_PROVIDER=rules\n', encoding='utf-8')
-    return Settings(env_file=env, state=tmp_path / 'state', demo=True)
+    return Settings(env_file=env, dataset=org_dataset, state=tmp_path / 'state', demo=True)
 
 
 def message(identifier, *, sender='person@example.org', subject='Нестандартный запрос',
@@ -58,7 +58,8 @@ def artifacts(service, kind):
         return db.execute('SELECT * FROM artifacts WHERE kind=? ORDER BY rowid', (kind,)).fetchall()
 
 
-def test_chat_prompt_has_profile_day_mail_tasks_and_protocol_sources(config):
+def test_chat_prompt_has_profile_day_mail_tasks_and_protocol_sources(config, customer_dataset):
+    config = replace(config, dataset=customer_dataset)
     service = Service(config, 'p01', clock=lambda: NOW)
     service.plan()
     service.ingest(emails=[message(
@@ -86,8 +87,16 @@ def test_chat_prompt_has_profile_day_mail_tasks_and_protocol_sources(config):
     assert not Service(config, 'elena_savelieva').chat_snapshot('прогноз')['history']
 
 
-def test_chat_and_plan_share_overdue_cutoff(config):
-    service = Service(config, 'p01', clock=lambda: NOW)
+def test_chat_and_plan_share_overdue_cutoff(config, tmp_path):
+    (tmp_path / 'org_structure.csv').write_bytes((config.dataset / 'org_structure.csv').read_bytes())
+    (tmp_path / 'tasks.csv').write_text(
+        'id,task,owner,due,status,source\n'
+        't001,Проверить макет,Иван Петров,2026-12-08,в работе,План\n'
+        't007,Сверить цены,Иван Петров,2026-12-09,в работе,План\n'
+        't008,Получить образцы,Иван Петров,2026-12-07,в работе,План\n',
+        encoding='utf-8',
+    )
+    service = Service(replace(config, dataset=tmp_path), 'p01', clock=lambda: NOW)
     for title, due in (('Сверить оценку', '2026-12-07'), ('Проверить воронку', '2026-12-08')):
         proposal, _ = service.save_chat_turn('Поручи', 'Подготовил', ChatAction('assign', route='p02', body=title,
                                                                            due=due))
@@ -99,6 +108,7 @@ def test_chat_and_plan_share_overdue_cutoff(config):
     assignments = {item['title']: item for item in data['assignments']}
     assert data['date'] == plan.today.isoformat() == '2026-12-08'
     assert not tasks['t001']['overdue'] and not tasks['t007']['overdue']
+    assert tasks['t008']['overdue']
     assert assignments['Сверить оценку']['overdue'] and not assignments['Проверить воронку']['overdue']
     assert ({(task['title'], task['due']) for task in tasks.values() if task['overdue']}
             | {(item['title'], item['deadline'][0]) for item in assignments.values() if item['overdue']}) == {
@@ -232,7 +242,8 @@ def test_claude_triage_validates_structured_fallback_and_skips_mandatory(monkeyp
         assert triage.classify(email).source == 'provider_error'
 
 
-def test_proactive_actions_are_grounded_and_idempotent(config):
+def test_proactive_actions_are_grounded_and_idempotent(config, customer_dataset):
+    config = replace(config, dataset=customer_dataset)
     service = Service(config, 'p01', clock=lambda: NOW)
     draft = service.stage_protocol(
         'promises', '# Сверка прогноза\nИван Петров обещал сверить прогноз до 09.12.2026.',
@@ -340,7 +351,8 @@ def test_assignment_confirmation_rolls_back_registry_and_queue_together(config, 
     assert len(artifacts(service, 'assignment')) == 1
 
 
-def test_duplicate_decision_cards_and_batch_resolution(config, monkeypatch):
+def test_duplicate_decision_cards_and_batch_resolution(config, monkeypatch, customer_dataset):
+    config = replace(config, dataset=customer_dataset)
     monkeypatch.setattr('assistant.service._now', lambda: NOW)
     service = Service(config, 'p01', clock=lambda: NOW)
     bot = AsyncMock()

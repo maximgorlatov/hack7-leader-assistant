@@ -15,7 +15,7 @@ from test_integrations import run_async
 from assistant import agent
 from assistant.bot import TelegramUI, _scope
 from assistant.chat import answer_question
-from assistant.models import DATASET, Email
+from assistant.models import Email
 from assistant.providers import chat_providers
 from assistant.service import Service
 from assistant.settings import Settings
@@ -384,10 +384,10 @@ def test_fallback_stages_a_reply_and_warns_when_it_cannot_read_the_attachment(se
 
 
 @pytest.mark.parametrize('mode', ['success', 'crash'])
-def test_agent_telegram_renders_grounded_offers_with_or_without_tools(config, fake, mode):
+def test_agent_telegram_renders_grounded_offers_with_or_without_tools(customer_dataset, config, fake, mode):
     setup, calls = fake
     setup(mode=mode, answer='Проверьте m013 и t005.')
-    settings = replace(config, dataset=DATASET, demo=True)
+    settings = replace(config, dataset=customer_dataset, demo=True)
     service = Service(settings, 'p01', clock=lambda: NOW)
     draft = service.stage_protocol(
         'promise', '# Сверка прогноза\nИван Петров обещал сверить прогноз до 09.12.2026.',
@@ -421,9 +421,9 @@ def test_agent_telegram_renders_grounded_offers_with_or_without_tools(config, fa
     assert all(pattern.fullmatch(button.callback_data) for button in buttons)
 
 
-def test_agent_can_select_specific_grounded_offers_without_staging_actions(config, fake, monkeypatch):
+def test_agent_can_select_specific_grounded_offers_without_staging_actions(customer_dataset, config, fake, monkeypatch):
     setup, _ = fake
-    service = Service(replace(config, dataset=DATASET, demo=True), 'p01', clock=lambda: NOW)
+    service = Service(replace(config, dataset=customer_dataset, demo=True), 'p01', clock=lambda: NOW)
     plan, _ = service.plan()
     reminder = next(item for item in plan.meeting_reminders if 'Облако Плюс' in item.task_title)
     monkeypatch.setattr(agent, 'MAX_ACTIONS', 3)

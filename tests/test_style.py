@@ -1,7 +1,6 @@
 import csv
 from pathlib import Path
 
-from assistant.models import DATASET
 from assistant.style import learn_style, load_style, save_style
 
 
@@ -12,8 +11,8 @@ def write_rows(path, rows):
         writer.writerows(rows)
 
 
-def test_supplied_dataset_marks_unknown_style_and_observed_behaviour():
-    learned = learn_style(DATASET, DATASET.parent / 'protocols', 'p01@company.example')
+def test_supplied_dataset_marks_unknown_style_and_observed_behaviour(customer_dataset):
+    learned = learn_style(customer_dataset, customer_dataset.parent / 'protocols', 'p01@company.example')
     assert load_style(Path('profiles/style/p01.yaml')) == learned
     assert learned.sent_samples == learned.protocol_samples == 0
     assert learned.address is learned.median_words is learned.signature is None

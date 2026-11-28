@@ -469,6 +469,8 @@ async def seed(settings: Settings, workspace: Workspace, profile: str, bot, scra
 
 async def run(args) -> None:
     settings = Settings.load(args.env_file, demo=True)
+    if not settings.env().get('ASSISTANT_DATASET'):
+        raise ValueError('Для истории Telegram задайте ASSISTANT_DATASET с набором задачи 7 и архивом протоколов.')
     workspace = Workspace.load(settings.topics)
     profile = settings.chats().get(settings.topic_owner)
     with TemporaryDirectory(prefix='.seed-history-', dir=Path.cwd()) as temporary:

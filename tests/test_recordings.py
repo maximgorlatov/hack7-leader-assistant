@@ -1,4 +1,3 @@
-import asyncio
 import json
 import os
 import re
@@ -26,6 +25,7 @@ from assistant.service import Service
 from assistant.settings import Settings
 from assistant.topics import Topic, Workspace
 from assistant.web import create_app
+from test_integrations import run_async, wakeable_loop
 
 QUOTE = 'Сверим северный прогноз до пятницы.'
 TITLE = 'Северный прогноз'
@@ -38,12 +38,13 @@ PROTOCOL = {
 
 
 @pytest.fixture
-def stand(tmp_path, monkeypatch):
+def stand(tmp_path, monkeypatch, org_dataset):
     monkeypatch.setenv('WEB_TOKEN', 'test-recorder-token')
     monkeypatch.setenv('DEEPGRAM_API_KEY', 'test-deepgram-token')
     settings = Settings(env_file=tmp_path / 'unused', state=tmp_path / 'state',
-                        profiles=Path('profiles').resolve(), demo=True)
-    with TestClient(create_app(settings)) as client:
+                        dataset=org_dataset, profiles=Path('profiles').resolve(), demo=True)
+
+    with TestClient(create_app(settings), backend_options={'loop_factory': wakeable_loop}) as client:
         yield client, settings
 
 
@@ -212,7 +213,7 @@ def test_protocol_in_meetings_topic_and_quote_in_assistant(stand, wav, recognize
     for function in ('send_plan', 'send_pending_mail', 'send_task_notices', 'send_hours', 'send_briefing', 'send_protection'):
         monkeypatch.setattr(f'assistant.bot.{function}', noop)
     workspace = Workspace(-100, {topic.value: index for index, topic in enumerate(Topic, 1)})
-    asyncio.run(tick_chat(None, settings, 123, 'p01', workspace=workspace))
+    run_async(tick_chat(None, settings, 123, 'p01', workspace=workspace))
     destination, published, profile = sent[0]
     assert (destination.chat_id, destination.thread_id, published.id, profile) == (
         -100, workspace.threads[Topic.MEETINGS], draft.id, 'p01',

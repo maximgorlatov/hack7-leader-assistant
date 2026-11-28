@@ -1,0 +1,23 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Kuznitsa//Public Demo//RU
+BEGIN:VEVENT
+UID:demo-batch@lumen-garden.example
+DTSTAMP:20260114T050000Z
+DTSTART:20260114T080000Z
+DTEND:20260114T083000Z
+SUMMARY:Пробная партия светильников
+CATEGORIES:проекты
+ATTENDEE;CN=Нина Берестова:mailto:p04@company.example
+ATTENDEE;CN=Глеб Искров:mailto:p07@company.example
+END:VEVENT
+BEGIN:VEVENT
+UID:demo-service@lumen-garden.example
+DTSTAMP:20260114T050000Z
+DTSTART:20260114T110000Z
+DTEND:20260114T113000Z
+SUMMARY:Встреча с командой сервиса
+CATEGORIES:сервис
+ATTENDEE;CN=Мира Листова:mailto:p06@company.example
+END:VEVENT
+END:VCALENDAR

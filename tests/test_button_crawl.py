@@ -12,7 +12,8 @@ from unittest.mock import AsyncMock
 from telegram.request import HTTPXRequest
 
 from assistant import bot as telegram
-from assistant.models import DATASET
+from assistant.service import Service
+from assistant.settings import DEMO_DATASET
 from test_integrations import run_async
 from test_leader_day import FakeTelegram, config  # noqa: F401 — фикстура
 
@@ -22,7 +23,10 @@ FAILURE = 'Действие прервалось'
 
 
 def test_every_button_on_every_screen_answers(config, monkeypatch, caplog):  # noqa: F811
-    settings = replace(config, dataset=DATASET, demo=True, mail_matrix=True)
+    settings = replace(config, dataset=DEMO_DATASET, demo=True, mail_matrix=True)
+    service = Service(settings, 'p01')
+    service.stage_protocol('button-crawl', '# Сверка\nОбсудили план испытаний.', service.clock(),
+                           ('p04@company.example',))
     fake = FakeTelegram()
 
     async def request(_, *args, **kwargs):
