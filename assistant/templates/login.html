@@ -3,6 +3,7 @@
 {% block body %}
 <section class="login card stack">
 <h1>Вход на стенд</h1>
+<p>Токен для проверки указан в форме подачи на хакатон (поле «Стенд» открывает панель сразу, без ввода токена).</p>
 {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
 <form action="/login" method="post" class="stack">
 <label>Токен доступа<input name="token" type="password" required autocomplete="current-password"></label>
