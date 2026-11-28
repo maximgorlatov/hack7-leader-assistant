@@ -11,14 +11,14 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 from .bot import metrics_text
-from .demo_data import CUSTOMER_DEMO_DAY, DemoData
+from .demo_data import (ARCHITECTURE_MEETING, CUSTOMER_DEMO_DAY, FOLLOWUP_MEETING, NEW_TASK,
+                        ORIGINAL_PHRASE, RECURRING_TASK, DemoData, demo_protocols)
 from .metrics import ru_number
 from .profile_store import atomic_write
 from .protocols import parse_protocol
 from .service import Service
 from .settings import Settings
 
-OLD = 'дорожную карту'
 NEW = 'план работ'
 
 
@@ -34,17 +34,6 @@ class DemoClock:
         if self.fixed:
             return self.instant
         return self.instant + timedelta(seconds=monotonic() - self.anchor)
-
-
-def demo_summary(dataset: Path) -> tuple[str, str]:
-    sources = (dataset.parent / 'protocols').rglob('07-14*Summary.txt')
-    source = next(sources, None)
-    if source is not None:
-        lines = source.read_text(encoding='utf-8-sig').splitlines()
-        excerpt = next((line for line in lines if OLD in line), None)
-        if excerpt:
-            return 'Архитектура проекта · фрагмент протокола заказчика', excerpt
-    return 'Архитектура проекта · сценарий', f'- Команда подготовит {OLD} на следующую встречу.'
 
 
 def run_day(settings: Settings, *, pause: float = 4, manual: bool = False,
@@ -69,11 +58,12 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False,
     synthetic = service.dataset_view().is_synthetic
     recurring_owner, closed_owner, first_owner = 'Алексей Новиков', 'Ольга Смирнова', 'Анна Волкова'
     if synthetic:
-        title, excerpt = 'Пробная партия светильников', f'- Команда подготовит {OLD} для выпуска пробной партии.'
+        title, excerpt = 'Пробная партия светильников', f'- Команда подготовит {ORIGINAL_PHRASE} для выпуска пробной партии.'
         recurring_owner, closed_owner, first_owner = 'Глеб Искров', 'Мира Листова', 'Нина Берестова'
     else:
-        title, excerpt = demo_summary(service.dataset)
-    recurring = 'Сверить прогноз продаж SMB'
+        bodies = demo_protocols(service.dataset, today)
+        title = bodies[ARCHITECTURE_MEETING].split('\n', 1)[0]
+    recurring = RECURRING_TASK
     earlier = today - timedelta(days=1)
     closed = 'Согласовать набор показателей'
     history = f'Планирование SMB\n## Поручения\n- [ ] {recurring_owner}: {recurring}\n- [ ] {closed_owner}: {closed}'
@@ -104,16 +94,20 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False,
         clock.advance(ended + timedelta(seconds=pause))
     tomorrow = today + timedelta(days=1)
     first = 'Подготовить сводку по требованиям'
-    protocol = (f'{title}\n\n## Обсудили\n{excerpt}\n\n## Поручения\n'
-                f'- [ ] {recurring_owner}: {recurring}; срок: {tomorrow}\n'
-                f'- [ ] {first_owner}: {first}; срок: {today}\n\n'
-                f'Встреча: {tomorrow}T11:00 | {tomorrow}T11:30 | Сверка архитектуры')
+    if synthetic:
+        protocol = (f'{title}\n\n## Обсудили\n{excerpt}\n\n## Поручения\n'
+                    f'- [ ] {recurring_owner}: {recurring}; срок: {tomorrow}\n'
+                    f'- [ ] {first_owner}: {first}; срок: {today}\n\n'
+                    f'Встреча: {tomorrow}T11:00 | {tomorrow}T11:30 | Сверка архитектуры')
+        bodies = {ARCHITECTURE_MEETING: protocol, FOLLOWUP_MEETING: f'Сверка формулировок\n{excerpt}'}
+    else:
+        protocol = bodies[ARCHITECTURE_MEETING]
     recipients = ('p04@company.example', 'p07@company.example')
-    draft = service.stage_protocol('demo-architecture', protocol, ended, recipients,
+    draft = service.stage_protocol(ARCHITECTURE_MEETING, protocol, ended, recipients,
                                    scenario_pause=pause if fixed else None)
     show(f'       Черновик #{draft.id} готов · {service.metrics()["protocol_seconds"]:g} с после завершения.')
     if manual:
-        show(f'       Telegram: «Править», отправьте «{OLD} => {NEW}», затем «Утвердить». Ожидание до 75 с.')
+        show(f'       Telegram: «Править», отправьте «{ORIGINAL_PHRASE} => {NEW}», затем «Утвердить». Ожидание до 75 с.')
         deadline = monotonic() + 75
         while any(item.id == draft.id for item in service.drafts()):
             if monotonic() >= deadline:
@@ -121,7 +115,7 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False,
             sleep(1)
     else:
         sleep(pause)
-        draft, rule = service.edit_protocol(draft.id, draft.revision, f'{OLD} => {NEW}')
+        draft, rule = service.edit_protocol(draft.id, draft.revision, f'{ORIGINAL_PHRASE} => {NEW}')
         show(f'       Правка руководителя в сценарии · {rule}')
         sleep(pause)
         if fixed:
@@ -132,7 +126,7 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False,
 
     clock.advance(stage(16))
     with service.registry() as registry:
-        task = next((task for task in registry.assignments(today) if task.title == first), None)
+        task = next((task for task in registry.assignments(today) if task.title == NEW_TASK), None)
         if task:
             registry.close(task.id, today)
     show(f'16:00  Контроль сроков · уведомлений в Outlook-очереди {service.remind()}.')
@@ -143,7 +137,7 @@ def run_day(settings: Settings, *, pause: float = 4, manual: bool = False,
     sleep(pause)
     if fixed:
         clock.advance(ended + timedelta(seconds=pause))
-    next_draft = service.stage_protocol('demo-followup', f'Сверка формулировок\n{excerpt}', ended, recipients,
+    next_draft = service.stage_protocol(FOLLOWUP_MEETING, bodies[FOLLOWUP_MEETING], ended, recipients,
                                         scenario_pause=pause if fixed else None)
     if NEW in next_draft.body:
         show(f'17:00  Следующий черновик уже использует «{NEW}».')

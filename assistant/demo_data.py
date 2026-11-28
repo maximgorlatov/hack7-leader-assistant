@@ -17,8 +17,38 @@ CUSTOMER_DEMO_DAY = date(2026, 11, 27)
 SNAPSHOT_CALENDAR_ID = 'PRODID:-//Kuznitsa//Synthetic//RU'
 PUBLIC_DEMO_DAY = date(2026, 1, 14)
 PUBLIC_DEMO_CALENDAR_ID = 'PRODID:-//Kuznitsa//Public Demo//RU'
+ARCHITECTURE_MEETING = 'demo-architecture'
+FOLLOWUP_MEETING = 'demo-followup'
+RECURRING_TASK = 'Сверить прогноз продаж SMB'
+NEW_TASK = 'Подготовить сводку по требованиям'
+ORIGINAL_PHRASE = 'дорожную карту'
 MONTH_NAMES = ('январь', 'февраль', 'март', 'апрель', 'май', 'июнь',
                'июль', 'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь')
+
+
+def demo_summary(dataset: Path) -> tuple[str, str]:
+    sources = (dataset.parent / 'protocols').rglob('07-14*Summary.txt')
+    source = next(sources, None)
+    if source is not None:
+        lines = source.read_text(encoding='utf-8-sig').splitlines()
+        excerpt = next((line for line in lines if ORIGINAL_PHRASE in line), None)
+        if excerpt:
+            return 'Архитектура проекта · фрагмент протокола заказчика', excerpt
+    return 'Архитектура проекта · сценарий', f'- Команда подготовит {ORIGINAL_PHRASE} на следующую встречу.'
+
+
+def demo_protocols(dataset: Path, day: date) -> dict[str, str]:
+    title, excerpt = demo_summary(dataset)
+    tomorrow = day + timedelta(days=1)
+    return {
+        ARCHITECTURE_MEETING: (
+            f'{title}\n\n## Обсудили\n{excerpt}\n\n## Поручения\n'
+            f'- [ ] Алексей Новиков: {RECURRING_TASK}; срок: {tomorrow}\n'
+            f'- [ ] Анна Волкова: {NEW_TASK}; срок: {day}\n\n'
+            f'Встреча: {tomorrow}T11:00 | {tomorrow}T11:30 | Сверка архитектуры'
+        ),
+        FOLLOWUP_MEETING: f'Сверка формулировок\n{excerpt}',
+    }
 
 
 class DemoData:

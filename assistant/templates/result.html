@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% set heading = {'protocol': 'Протокол встречи', 'correction': 'Правка протокола', 'plan': 'Утренний план'}[view] %}
+{% block title %}{{ heading }} · {{ profile.name }}{% endblock %}
+{% block body %}
+<style>
+.result-text { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+.plan-items { margin: 0; padding-left: 1.4rem; }
+.plan-items li + li { margin-top: .5rem; }
+</style>
+<div class="stack">
+  <nav aria-label="Разделы"><a href="/?profile={{ profile.id }}">Панель</a></nav>
+  <h1>{{ heading }}</h1>
+  <p class="muted">{{ profile.name }}{% if view == 'plan' %} · {{ plan_day.strftime('%d.%m.%Y') }}{% endif %}</p>
+  {% if view == 'protocol' %}
+  <section class="card stack">
+    <h2>Черновик</h2>
+    {% if original %}<pre class="result-text">{{ original }}</pre>
+    {% else %}<p class="muted">Исходный текст черновика не сохранился.</p>{% endif %}
+  </section>
+  {% if draft.status == 'approved' or draft.revision > 1 %}
+  <section class="card stack">
+    <h2>{{ 'Утверждённая версия' if draft.status == 'approved' else 'Исправленный черновик' }}</h2>
+    <pre class="result-text">{{ draft.body }}</pre>
+  </section>
+  {% endif %}
+  {% elif view == 'correction' %}
+  {% for _, before, after in rules %}
+  <section class="card stack">
+    <h2>Было</h2>
+    <pre class="result-text">{{ before }}</pre>
+    <h2>Стало</h2>
+    {% if after %}<pre class="result-text">{{ after }}</pre>
+    {% else %}<p>Строку убрали.</p>{% endif %}
+  </section>
+  {% endfor %}
+  <p><a href="/results/{{ profile.id }}/protocols/{{ correction.source }}">Протокол, в котором сохранили правку</a></p>
+  <section class="card stack">
+    <h2>Следующий черновик</h2>
+    {% if example %}
+    <p>Фрагмент с сохранённой формулировкой</p>
+    <pre class="result-text">{{ example.excerpt }}</pre>
+    <p><a href="/results/{{ profile.id }}/protocols/{{ example.id }}">{{ example.title }}</a></p>
+    {% else %}
+    <p>Правка применится к следующему протоколу, в котором встретится исходная формулировка.</p>
+    {% endif %}
+  </section>
+  {% else %}
+  <section class="card stack" aria-label="Расписание">
+    {% if plan.note %}<p>{{ plan.note }}</p>{% endif %}
+    <ol class="plan-items">
+      {% for item in plan['items']|sort(attribute='start') %}
+      <li><strong>{{ item.start }}–{{ item.end }}</strong> {{ item.title }}{% if item.with %} · {{ item.with }}{% endif %}</li>
+      {% endfor %}
+    </ol>
+    {% if plan.moved %}
+    <h2>Перенесено</h2>
+    <ul class="plan-items">{% for item in plan.moved %}<li>{{ item }}</li>{% endfor %}</ul>
+    {% endif %}
+    {% if plan.confirmed %}<p>План утверждён.</p>{% endif %}
+  </section>
+  {% endif %}
+</div>
+{% endblock %}

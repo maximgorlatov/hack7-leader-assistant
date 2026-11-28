@@ -1,9 +1,12 @@
 {% extends "base.html" %}
-{% block title %}Поручения · Запись встречи{% endblock %}
+{% block title %}Поручения из протоколов · ИИ-помощник{% endblock %}
 {% block body %}
 <div class="stack">
-  <nav aria-label="Разделы"><a href="/record?profile={{ profile.id }}">Запись встречи</a></nav>
-  <h1>Поручения</h1>
+  <nav aria-label="Разделы">
+    <a href="/?profile={{ profile.id }}">Панель</a>
+    <a href="/record?profile={{ profile.id }}">Запись встречи</a>
+  </nav>
+  <h1>Поручения из протоколов</h1>
   <section class="card stack">
     <h2>Ждут утверждения</h2>
     {% for task in pending %}

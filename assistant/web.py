@@ -6,12 +6,14 @@ import hmac
 from datetime import date
 from pathlib import Path
 from posixpath import normpath
+from typing import Annotated
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 from zoneinfo import ZoneInfoNotFoundError
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Path as RoutePath
 from fastapi.responses import HTMLResponse, RedirectResponse
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from starlette.concurrency import run_in_threadpool
@@ -24,9 +26,11 @@ from .profile_store import Profiles
 from .recording_web import recorder_routes
 from .service import Service
 from .settings import Settings
+from .web_results import Results
 
 HOST, PORT = '127.0.0.1', 18081
 COOKIES = 'assistant_session'
+ResultId = Annotated[int, RoutePath(ge=1, le=2**63 - 1)]
 DAYS = dict(zip(WEEKDAYS, ('Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'), strict=True))
 ASSUMPTION_LABELS = {
     'minutes_per_email': 'Минут на письмо',
@@ -172,8 +176,10 @@ def create_app(settings: Settings | None = None, *, lifespan=None, replay_day: d
         empty_profile = (selected != settings.dataset_profile and not any(service.dataset.glob('*'))
                          and not events and not metrics['open_before'] and not metrics['mail_total']
                          and not metrics['protocols'] and not metrics['tasks']['tasks'])
+        results = Results(settings, selected, customer_day)
         return dict(profiles=all_profiles, profile=service.profile,
                     metrics=metrics, events=events, empty_profile=empty_profile,
+                    event_links=results.event_links(), plan_day=customer_day if results.plan() else None,
                     customer_week=customer_day is not None, projection=projection if customer_day else None)
 
     def signed_in() -> RedirectResponse:
@@ -209,6 +215,37 @@ def create_app(settings: Settings | None = None, *, lifespan=None, replay_day: d
         if not authenticated(request):
             raise HTTPException(401)
         return render('dashboard.html', **overview(profile))
+
+    def result_page(request: Request, profile_id: str, view: str, item: int | None = None) -> HTMLResponse:
+        if not authenticated(request):
+            raise HTTPException(401)
+        try:
+            profile = profiles.get(profile_id)
+        except ValueError as exc:
+            raise HTTPException(404, 'Профиль не найден') from exc
+        results = Results(settings, profile.id, replay_day)
+        if view == 'protocol':
+            data = results.protocol(item)
+        elif view == 'correction':
+            data = results.correction(item)
+        else:
+            plan = results.plan()
+            data = dict(plan=plan, plan_day=results.replay_day) if plan else None
+        if data is None:
+            raise HTTPException(404, 'Результат не найден')
+        return render('result.html', profile=profile, view=view, **data)
+
+    @app.get('/results/{profile}/protocols/{item}', response_class=HTMLResponse)
+    def protocol_result(request: Request, profile: str, item: ResultId):
+        return result_page(request, profile, 'protocol', item)
+
+    @app.get('/results/{profile}/corrections/{item}', response_class=HTMLResponse)
+    def correction_result(request: Request, profile: str, item: ResultId):
+        return result_page(request, profile, 'correction', item)
+
+    @app.get('/results/{profile}/plan', response_class=HTMLResponse)
+    def plan_result(request: Request, profile: str):
+        return result_page(request, profile, 'plan')
 
     def editor(data: dict, *, create: bool, status_code: int = 200, error: str = '') -> HTMLResponse:
         return render('profile.html', status_code=status_code, data=form_values(data), create=create, error=error,

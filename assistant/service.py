@@ -2332,7 +2332,7 @@ class Service:
 
     def events(self) -> list[sqlite3.Row]:
         with self.database() as db:
-            return db.execute('SELECT created, kind, detail FROM events ORDER BY id DESC LIMIT 30').fetchall()
+            return db.execute('SELECT id, created, kind, detail FROM events ORDER BY id DESC LIMIT 30').fetchall()
 
 
 def main() -> None:
